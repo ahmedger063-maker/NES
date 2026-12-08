@@ -1,0 +1,3972 @@
+claude-sonnet-5-5-high
+
+سأبدأ باستكشاف المشروع الحالي ثم مستودع GitHub.
+List/
+FetchedGitHub - ahmedger063-maker/NESgithub.com
+
+Super Mario Bros. 3 مع ملف zip. سأحمّلهما وأفحصهما.
+cd /tmp/w/proj && cat public/rom-hack/README.md && wc -l public/rom-hack/* src/nes/* src/App.tsx && cat package.json && cat public/rom-hack/build.py
+
+# SMB3 simultaneous 2-player CO-OP hack (Mario + Luigi on the same screen)
+
+Source: assembly patches on top of captainsouthbird's SMB3 disassembly (PRG1 / USA).
+Output: smb3-coop.ips (apply to "Super Mario Bros. 3 (USA).nes", 393,232 bytes).
+
+Build:
+  git clone https://github.com/captainsouthbird/smb3.git dis
+  git clone https://github.com/camsaul/nesasm.git && (cd nesasm/source && make)
+  python3 build.py <abs path to dis> <abs path to nesasm/nesasm> <orig.nes> <out_dir>
+
+How it works: Player_Update runs twice per frame. The 2nd player's variables are
+swapped in/out of the live player RAM (table driven), enemies/items hit-test both
+players, pad 2 drives the 2nd player, Luigi gets sprite palette 1 (green), a dead
+player respawns at the other one, and if the main player dies while the other lives
+the roles are swapped.
+
+Changes vs. the previous attempt: Luigi's colours are now actually written into
+Palette_Buffer every frame (they were never applied before).
+   18 public/rom-hack/README.md
+  400 public/rom-hack/b29.asm
+  101 public/rom-hack/build.py
+   34 public/rom-hack/defs.asm
+   87 public/rom-hack/fixed_a.asm
+   56 public/rom-hack/fixed_b.asm
+   32 public/rom-hack/fixed_c.asm
+    3 src/nes/coopPatch.ts
+   41 src/nes/ips.ts
+  234 src/nes/useEmulator.ts
+  263 src/App.tsx
+ 1269 total
+{
+  "name": "react-vite-tailwind",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "clsx": "2.1.1",
+    "jsnes": "^3.1.0",
+    "react": "19.2.6",
+    "react-dom": "19.2.6",
+    "tailwind-merge": "3.4.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.1.17",
+    "@types/node": "22.19.17",
+    "@types/react": "19.2.7",
+    "@types/react-dom": "19.2.3",
+    "@vitejs/plugin-react": "5.1.1",
+    "tailwindcss": "4.1.17",
+    "typescript": "5.9.3",
+    "vite": "7.3.7",
+    "vite-plugin-singlefile": "2.3.0"
+  }
+}
+#!/usr/bin/env python3
+"""Builds the co-op ROM: needs the SMB3 (PRG1) disassembly checkout + nesasm.
+usage: build.py <disasm_dir> <nesasm_bin> <orig.nes> <out_dir>"""
+import sys, os, re, shutil, subprocess, base64
+dis, nesasm, orig, out = sys.argv[1:5]
+HERE = os.path.dirname(os.path.abspath(__file__))
+W = os.path.join(out, "w")
+
+def rd(p): return open(p, encoding="latin-1").read()
+def wr(p, s): open(p, "w", encoding="latin-1").write(s)
+
+def prep(pads):
+    if os.path.exists(W): shutil.rmtree(W)
+    shutil.copytree(dis, W, ignore=shutil.ignore_patterns(".git", "*.nes", "*.fns"))
+    for f in ["defs", "fixed_a", "fixed_b", "fixed_c", "b29"]:
+        shutil.copy(os.path.join(HERE, f + ".asm"), os.path.join(W, "PRG", "coop_" + f + ".asm"))
+    P = lambda n: os.path.join(W, "PRG", n)
+    def rep(path, old, new):
+        s = rd(path)
+        assert old in s, (path, old)
+        wr(path, s.replace(old, new, 1))
+    # defs
+    rep(os.path.join(W, "smb3.asm"), "\t.bank 0\n", '\t.include "PRG/coop_defs.asm"\n\t.bank 0\n')
+    # PRG008 hooks
+    p8 = P("prg008.asm")
+    rep(p8, "\tJSR Player_Update\t ; WHERE THE PLAYER", "\tJSR Coop_FrameHook\t ; WHERE THE PLAYER")
+    rep(p8, "\tSTA Level_ChangeReset ; Set Level_ChangeReset = 0", "\tJSR CoopLevelInit ; Set Level_ChangeReset = 0")
+    rep(p8, "\tJSR Level_SetPlayerPUpPal ; Set power up's correct palette\n\nPRG008_A3FA:", "\tJSR CoopHookC ; Set power up's correct palette\n\nPRG008_A3FA:")
+    rep(p8, "\tJSR Player_DrawAndDoActions29\t; Draw Player and perform", "\tJSR CoopHookA\t; Draw Player and perform")
+    rep(p8, "\tJSR Player_DoScrolling\t", "\tJSR CoopHookB\t")
+    # PRG000: hit test + die
+    p0 = P("prg000.asm")
+    rep(p0, "\tLDA #$01\t ; Test only, do NOT perform \"collide\" routine\n\tJMP PRG000_D83D\t ; Jump to PRG000_D83D",
+            "\tLDA #$01\t ; Test only, do NOT perform \"collide\" routine\n\tJMP Coop_HitWrap")
+    rep(p0, "\tLDA #$00\t; Test and do \"collide\" routine\n\nPRG000_D83D:\n\tSTA <Temp_Var16\t ; Temp_Var16 = 0 or 1, depending on entry point\n",
+            "\tJMP Coop_HitWrap0\n\t.byte $EA\n\nCoop_HitCore:\n")
+    rep(p0, "Player_Die:\n\t; Queue death song\n\tLDA Sound_QMusic1\n", "Player_Die:\n\tJMP Coop_DieHook\n")
+    # map: never alternate players, hide the idle 2nd map marker
+    p30 = P("prg030.asm")
+    rep(p30, "\tINX\n\tSTX Player_Current\n\tCPX Total_Players", "\tLDX #$00\n\tNOP\n\tNOP\n\tCPX Total_Players")
+    rep(P("prg010.asm"), "\tLDA Total_Players\n\tCMP #$01\n\tBEQ PRG010_D16F\t \t; If Total_Players = 1 (1P mode), jump to PRG010_D16F\n",
+        "\tJMP PRG010_D16F\n\tNOP\n\tNOP\n\tNOP\n\tNOP\n")
+    # code slots
+    def pad(n): 
+        lines = []
+        while n > 0:
+            k = min(16, n); lines.append("\t.byte " + ", ".join(["$FF"] * k)); n -= k
+        return "\n".join(lines) + "\n"
+    def slot(path, a, b, name, cap_key):
+        L = rd(path).split("\n")
+        code = rd(os.path.join(HERE, name + ".asm"))
+        L[a-1:b] = [code + pad(pads.get(cap_key, 0))]
+        wr(path, "\n".join(L))
+    slot(P("prg031.asm"), 1241, 1248, "fixed_b", "B")
+    slot(P("prg031.asm"), 59, 66, "fixed_a", "A")
+    slot(P("prg029.asm"), 159, 256, "b29", "M")
+    wr(p30, rd(p30) + "\n" + rd(os.path.join(HERE, "fixed_c.asm")))
+
+def assemble():
+    r = subprocess.run([nesasm, "smb3.asm"], cwd=W, capture_output=True, text=True)
+    if "error" in (r.stdout + r.stderr).lower() or not os.path.exists(os.path.join(W, "smb3.nes")):
+        print(r.stdout[-3000:], r.stderr[-2000:]); sys.exit(1)
+    syms = {}
+    for l in open(os.path.join(W, "smb3.fns")):
+        m = re.match(r"^(\S+)\s+= \$([0-9A-F]+)", l)
+        if m: syms[m.group(1)] = int(m.group(2), 16)
+    return syms
+
+prep({})
+s = assemble()
+sizes = {k: s[k + "_End"] - s[k + "_Start"] for k in ["Coop_A", "Coop_B", "Coop_C", "Coop29"]}
+print("sizes", sizes, "A@", hex(s["Coop_A_Start"]), "B@", hex(s["Coop_B_Start"]), "C@", hex(s["Coop_C_Start"]), "M@", hex(s["Coop29_Start"]))
+caps = {"A": 128, "B": 111, "M": 1558}
+need = {"A": sizes["Coop_A"], "B": sizes["Coop_B"], "M": sizes["Coop29"]}
+for k in caps:
+    assert need[k] <= caps[k], ("slot overflow", k, need[k], caps[k])
+assert sizes["Coop_C"] <= 74, ("slot C overflow", sizes["Coop_C"])
+prep({k: caps[k] - need[k] for k in caps})
+s = assemble()
+new = open(os.path.join(W, "smb3.nes"), "rb").read()
+old = open(orig, "rb").read()
+assert len(new) == len(old), (len(new), len(old))
+# IPS
+recs = []; i = 0; n = len(new)
+while i < n:
+    if new[i] != old[i]:
+        j = i
+        while j < n and (new[j] != old[j] or (j + 1 < n and new[j+1] != old[j+1] and j - i < 0xFFF0)): j += 1
+        recs.append((i, new[i:j])); i = j
+    else: i += 1
+ips = bytearray(b"PATCH")
+for off, data in recs:
+    if off == 0x454F46: raise SystemExit("offset collides with EOF marker")
+    for k in range(0, len(data), 0xFFFF):
+        ch = data[k:k+0xFFFF]
+        ips += (off + k).to_bytes(3, "big") + len(ch).to_bytes(2, "big") + ch
+ips += b"EOF"
+open(os.path.join(out, "smb3-coop.ips"), "wb").write(ips)
+open(os.path.join(out, "smb3-coop.nes"), "wb").write(new)
+import json; json.dump(s, open(os.path.join(out, "syms.json"), "w"))
+print("IPS bytes", len(ips), "records", len(recs))
+
+cd /tmp/w/proj && cat src/nes/coopPatch.ts src/nes/ips.ts
+
+// IPS patch (smb3-coop.ips) - built from public/rom-hack/*.asm on top of the SMB3 (PRG1) disassembly
+export const COOP_IPS_B64 =
+  "UEFUQ0gAGEkABhPpTBHp6gAajAADTFfpAQG5AAK2nwECUgADILbiAQQIAAKt4gEEgwACj+IBBIwAAqDiAVE8AAdMb9Hq6urqA6X6AtV1AAGHAAGQAAGiAAGrAAG0AAG9AAHPAAHYAAHmAAPtAAXdAwEfBAIRBQMVBQEXBQFFBQJPBQtpBQFrBQZzBQyJBQONBQGkBgJNBwFfBwGtnnnwQckB0ANMvMbJAtADTMjHyQPQA0x3yKkAjaV5jZl5jZp5jZ15jZt5jZx5jaZ5jZh5jZd5rSsHyQLQB6Ud0APul3lgrZd58PqiTb3qxZ3Qe8oQ9yBwx62aefDnIJ7GhReEGGCl9Skwjap5pfYpzw2qeail9ykwjap5pfgpzw2qeWCtl3nwNK2ledAT7qV5rUcHjal5ICXHqQGNmXnQH62ZedAarZ158BLOnXnQDakAjal5ICXHqQGNmXmpAGClF42neaUYjah5rZp50A+l+CnPhRel9inPhRipAWCl9ynPhRel9SnPhRipAWCldY2qeaWHjat5pZCNrHmloo2teaJAqQCdsHnKEPogQOKtqnmFda2reYWHrax5hZCtrXmFoq2peYXtqUCF76kBhdipYI1SBSBA4mCtnHnwF6kAjZx5jZl5qXiNnXmtcQUF8dADjRAFrZt58DapAI2bea2ZefAsqQCF8Y0QBaIooAap+J0AAujo6OiI0PYgQOKtmnlJAY2aeakAjZl5qXiNnXlgrZd50AFgraZ58FGpAI2mea28eY1HB62neYUXrah5hRiiAL0CAin8CQGdAgLo6Ojo4BjQ7q2jec2kefAgpRUpAdAKraN5jRsHogDwAqIooAap+J0AAujo6OiI0PYgcMepKo3WB6k2jdcHqQ+N2AelFSkH0DquAAPgMLAzqT+dAQOpFZ0CA6kDnQMDqSqdBAON1gepNp0FA43XB6kPnQYDjdgHqQCdBwOKGGkGjQADYK3vA9D6pZA45f2NqnmldeUSMB/QB62qecnokOOl/Rhp4IWQpRJpAIV1pb0w0qkAhb1gpf0YaQSFkKUSaQCFdaW9ELypAIW9YAPHqwAEogDq6gPfxgBCqQAgc+IgyqOtGweNo3mpASBz4vAoIEDiqQGNmHmpAI2OBSDKo6kojY4FqQCNmHmtGweNpHkgQOKpAY2meakCTHPiA+JQAH6iAKAAudB7hQC50XuFAbnSe4UCmEigALEASL2weZEAaJ2weejIxALQ7mgYaQOowE7Q0mCNnnmtHwdIqR2NHwcg0f8gOMaqaI0fByDR/4pgrZh50ANMFqKtVgXwA85WBWCtmHnQA0wfsakDTHPirZh50ANMSaVgjWEFqQRMc+ID6SEAZ6kAhQ+NonmOoXmMoHmtmHnQMSA/2LAlrZl58CCpAY2YeSBA4q6heaygea2ieYUPID/YCCBA4qkAjZh5KK6heaygeWBMP9itl3nwFq2YefAGqQGNnHlgrZl58AapAY2beWCt9ARMf9pFT0Y=";
+// IPS patch applier – the standard format used by ROM hackers.
+export function applyIps(rom: Uint8Array, patch: Uint8Array): Uint8Array {
+  const magic = String.fromCharCode(...patch.slice(0, 5));
+  if (magic !== "PATCH") throw new Error("الملف ليس باتش IPS صالح");
+
+  let out = new Uint8Array(rom);
+  const ensure = (size: number) => {
+    if (size > out.length) {
+      const bigger = new Uint8Array(size);
+      bigger.set(out);
+      out = bigger;
+    }
+  };
+
+  let p = 5;
+  while (p + 3 <= patch.length) {
+    if (patch[p] === 0x45 && patch[p + 1] === 0x4f && patch[p + 2] === 0x46) {
+      // "EOF" – optional 3 byte truncate length may follow
+      if (p + 6 <= patch.length) {
+        const cut = (patch[p + 3] << 16) | (patch[p + 4] << 8) | patch[p + 5];
+        if (cut < out.length) out = out.slice(0, cut);
+      }
+      return out;
+    }
+    const offset = (patch[p] << 16) | (patch[p + 1] << 8) | patch[p + 2];
+    const size = (patch[p + 3] << 8) | patch[p + 4];
+    p += 5;
+    if (size === 0) {
+      const run = (patch[p] << 8) | patch[p + 1];
+      const val = patch[p + 2];
+      p += 3;
+      ensure(offset + run);
+      out.fill(val, offset, offset + run);
+    } else {
+      ensure(offset + size);
+      out.set(patch.slice(p, p + size), offset);
+      p += size;
+    }
+  }
+  throw new Error("باتش IPS تالف (لا توجد علامة EOF)");
+}
+
+cd /tmp/w/proj/public/rom-hack && cat defs.asm fixed_a.asm fixed_b.asm fixed_c.asm b29.asm
+
+; ---------------------------------------------------------------
+; SMB3 simultaneous 2-player CO-OP hack - variable definitions
+; All variables live in unused MMC3 SRAM ($7997-$79FF / $7BD0-$7C1F)
+; ---------------------------------------------------------------
+Coop_On		= $7997	; 1 = co-op active in this level
+Coop_InPartner	= $7998	; 1 while the 2nd player's state is swapped in
+Coop_P2Alive	= $7999	; 1 = 2nd player on screen and alive
+Coop_Role	= $799A	; 0 = P1 pad drives the main player, 1 = P2 pad does
+Coop_SwapPend	= $799B	; main player "died" -> swap roles
+Coop_DeadNow	= $799C	; 2nd player "died"
+Coop_Timer	= $799D	; respawn timer
+Coop_Mode	= $799E
+Coop_Ret	= $799F
+Coop_TmpY	= $79A0
+Coop_TmpX	= $79A1
+Coop_TmpF	= $79A2
+Coop_BankMain	= $79A3
+Coop_BankP2	= $79A4
+Coop_Init	= $79A5
+Coop_Ran	= $79A6
+Coop_SvH	= $79A7
+Coop_SvI	= $79A8
+Coop_Suit	= $79A9
+Coop_T0		= $79AA
+Coop_T1		= $79AB
+Coop_T2		= $79AC
+Coop_T3		= $79AD
+Coop_SprS	= $79AE
+
+Coop_Save	= $79B0	; 65 bytes: the stored state of the "other" player
+Coop_Tbl	= $7BD0	; 78 bytes: swap table (copied from PRG029 each frame)
+
+COOP_NENT	= 26
+COOP_SAVESZ	= 65
+; ---- fixed bank PRG031 slot A ($E240): swap routine, bank trampoline, Player_Update hooks ----
+Coop_A_Start:
+
+; Exchange the live player variables with the stored ones (table driven)
+Coop_Swap:
+	LDX #$00
+	LDY #$00
+CSw_Ent:
+	LDA Coop_Tbl,Y
+	STA <Temp_Var1
+	LDA Coop_Tbl+1,Y
+	STA <Temp_Var2
+	LDA Coop_Tbl+2,Y
+	STA <Temp_Var3
+	TYA
+	PHA
+	LDY #$00
+CSw_Byte:
+	LDA [Temp_Var1],Y
+	PHA
+	LDA Coop_Save,X
+	STA [Temp_Var1],Y
+	PLA
+	STA Coop_Save,X
+	INX
+	INY
+	CPY <Temp_Var3
+	BNE CSw_Byte
+	PLA
+	CLC
+	ADC #$03
+	TAY
+	CPY #(COOP_NENT*3)
+	BNE CSw_Ent
+	RTS
+
+; Call the PRG029 co-op logic with A = mode; returns A
+Coop_B29:
+	STA Coop_Mode
+	LDA PAGE_C000
+	PHA
+	LDA #29
+	STA PAGE_C000
+	JSR PRGROM_Change_C000
+	JSR Coop29_Main
+	TAX
+	PLA
+	STA PAGE_C000
+	JSR PRGROM_Change_C000
+	TXA
+	RTS
+
+; Replaces "JSR Player_DrawAndDoActions29" inside Player_Update
+CoopHookA:
+	LDA Coop_InPartner
+	BNE CHA_P
+	JMP Player_DrawAndDoActions29
+CHA_P:
+	LDA Player_HaltTick
+	BEQ CHA_R
+	DEC Player_HaltTick
+CHA_R:
+	RTS
+
+; Replaces "JSR Player_DoScrolling" inside Player_Update
+CoopHookB:
+	LDA Coop_InPartner
+	BNE CHB_P
+	JMP Player_DoScrolling
+CHB_P:
+	LDA #$03
+	JMP Coop_B29
+
+; Replaces "JSR Level_SetPlayerPUpPal" inside Player_Update
+CoopHookC:
+	LDA Coop_InPartner
+	BNE CHC_R
+	JMP Level_SetPlayerPUpPal
+CHC_R:
+	RTS
+
+; Replaces "STA Level_ChangeReset" inside Level_Initialize (A = 0 here)
+CoopLevelInit:
+	STA Level_ChangeReset
+	LDA #$04
+	JMP Coop_B29
+Coop_A_End:
+; ---- fixed bank PRG031 slot B ($E911): object hit test wrapper + Player_Die hook ----
+Coop_B_Start:
+
+; Entered (via JMP) from Object_HitTest / Object_HitTestRespond with A = entry flag
+Coop_HitWrap0:
+	LDA #$00
+Coop_HitWrap:
+	STA <Temp_Var16
+	STA Coop_TmpF
+	STX Coop_TmpX
+	STY Coop_TmpY
+	LDA Coop_InPartner
+	BNE CHW_Core
+	JSR Coop_HitCore	; test the main player first
+	BCS CHW_Ret
+	LDA Coop_P2Alive
+	BEQ CHW_Ret
+	LDA #$01
+	STA Coop_InPartner
+	JSR Coop_Swap		; bring the 2nd player in...
+	LDX Coop_TmpX
+	LDY Coop_TmpY
+	LDA Coop_TmpF
+	STA <Temp_Var16
+	JSR Coop_HitCore	; ...and test him too
+	PHP
+	JSR Coop_Swap
+	LDA #$00
+	STA Coop_InPartner
+	PLP
+CHW_Ret:
+	LDX Coop_TmpX
+	LDY Coop_TmpY
+	RTS
+CHW_Core:
+	JMP Coop_HitCore
+
+; Entered (via JMP) from the first instruction of Player_Die
+Coop_DieHook:
+	LDA Coop_On
+	BEQ CD_Orig
+	LDA Coop_InPartner
+	BEQ CD_Main
+	LDA #$01
+	STA Coop_DeadNow
+	RTS
+CD_Main:
+	LDA Coop_P2Alive
+	BEQ CD_Orig
+	LDA #$01
+	STA Coop_SwapPend
+	RTS
+CD_Orig:
+	LDA Sound_QMusic1
+	JMP Player_Die+3
+Coop_B_End:
+; ---- fixed bank PRG030 end ($9FB6): per-frame player driver ----
+Coop_C_Start:
+
+; Replaces "JSR Player_Update" in Player_DoGameplay
+Coop_FrameHook:
+	LDA #$00
+	JSR Coop_B29		; mode 0: pre-frame (pads / flags)
+	JSR Player_Update	; main player (completely original)
+	LDA PatTable_BankSel+2
+	STA Coop_BankMain
+	LDA #$01
+	JSR Coop_B29		; mode 1: spawn / respawn / pads for 2nd player
+	BEQ CFH_Post
+	JSR Coop_Swap
+	LDA #$01
+	STA Coop_InPartner
+	LDA #$00
+	STA Player_SprOff	; 2nd player draws into the first OAM slots
+	JSR Player_Update	; 2nd player, same engine, other variables
+	LDA #$28
+	STA Player_SprOff
+	LDA #$00
+	STA Coop_InPartner
+	LDA PatTable_BankSel+2
+	STA Coop_BankP2
+	JSR Coop_Swap
+	LDA #$01
+	STA Coop_Ran
+CFH_Post:
+	LDA #$02
+	JMP Coop_B29		; mode 2: post-frame (deaths, sprites, palette)
+Coop_C_End:
+; ---- PRG029 free space: main co-op logic (data only, never calls other banks except fixed ones) ----
+Coop29_Start:
+
+; Swap table: address (word), length (byte) of every per-player variable block
+Coop29_Tbl:
+	.word $0075 
+	.byte 1		; Player_XHi
+	.word $0087
+	.byte 1		; Player_YHi
+	.word $0090
+	.byte 1		; Player_X
+	.word $00A2
+	.byte 1		; Player_Y
+	.word $00AB
+	.byte 1		; Player_SpriteX
+	.word $00B4
+	.byte 1		; Player_SpriteY
+	.word $00BD
+	.byte 1		; Player_XVel
+	.word $00CF
+	.byte 1		; Player_YVel
+	.word $00D8
+	.byte 1		; Player_InAir
+	.word $00E6
+	.byte 3		; Player_Slopes
+	.word $00ED
+	.byte 5		; Suit, Frame, FlipBits, WagCount, IsDying
+	.word $03DD
+	.byte 1		; Player_Power
+	.word $041F
+	.byte 2		; AllowAirJump, XVelAdj
+	.word $0511
+	.byte 3		; TailCount, InAir_OLD, FireCount
+	.word $0515
+	.byte 1		; PMeterCnt
+	.word $0517
+	.byte 1		; TailAttack
+	.word $0545
+	.byte 2		; Slide, UphillFlag
+	.word $054F
+	.byte 11	; Flip .. EndLevel
+	.word $0569
+	.byte 1		; SlideRate
+	.word $056B
+	.byte 6		; IsClimbing .. WhiteBlkCnt
+	.word $0573
+	.byte 12	; MoveLR .. BounceObj
+	.word $0589
+	.byte 3		; Slippery, SandSink, PartDetEn
+	.word $058D
+	.byte 1		; MushFall
+	.word $06A4
+	.byte 2		; IsHolding, IsHolding_OLD
+	.word $074D
+	.byte 1		; XVelFrac
+	.word $075F
+	.byte 1		; YVelFrac
+
+Coop29_Main:
+	LDA Coop_Mode
+	BEQ C29_Pre0
+	CMP #$01
+	BNE C29_N1
+	JMP C29_Pre1
+C29_N1:
+	CMP #$02
+	BNE C29_N2
+	JMP C29_Post
+C29_N2:
+	CMP #$03
+	BNE C29_N3
+	JMP C29_Clamp
+C29_N3:
+	; mode 4: level start -> reset everything
+	LDA #$00
+	STA Coop_Init
+	STA Coop_P2Alive
+	STA Coop_Role
+	STA Coop_Timer
+	STA Coop_SwapPend
+	STA Coop_DeadNow
+	STA Coop_Ran
+	STA Coop_InPartner
+	STA Coop_On
+	LDA Total_Players
+	CMP #$02
+	BNE C29_Ret
+	LDA <Map_Enter2PFlag
+	BNE C29_Ret
+	INC Coop_On
+C29_Ret:
+	RTS
+
+; ---------- mode 0: start of frame ----------
+C29_Pre0:
+	LDA Coop_On
+	BEQ C29_Ret
+	LDX #$4D
+C29_Cp:
+	LDA Coop29_Tbl,X
+	STA Coop_Tbl,X
+	DEX
+	BPL C29_Cp
+	JSR C29_Resolve
+	LDA Coop_Role
+	BEQ C29_Ret
+	; roles swapped: the main player is driven by pad 2
+	JSR C29_PadP2
+	STA <Pad_Holding
+	STY <Pad_Input
+	RTS
+
+; returns A = pad 2 holding (start/select from pad 1), Y = pad 2 pressed
+C29_PadP2:
+	LDA <Controller1Press
+	AND #$30
+	STA Coop_T0
+	LDA <Controller2Press
+	AND #$CF
+	ORA Coop_T0
+	TAY
+	LDA <Controller1
+	AND #$30
+	STA Coop_T0
+	LDA <Controller2
+	AND #$CF
+	ORA Coop_T0
+	RTS
+
+; ---------- mode 1: decide whether the 2nd player runs ----------
+C29_Pre1:
+	LDA Coop_On
+	BEQ C29_Z
+	LDA Coop_Init
+	BNE C29_P1a
+	INC Coop_Init
+	LDA World_Map_Power+1
+	STA Coop_Suit
+	JSR C29_Spawn
+	LDA #$01
+	STA Coop_P2Alive
+	BNE C29_P1b
+C29_P1a:
+	LDA Coop_P2Alive
+	BNE C29_P1b
+	LDA Coop_Timer
+	BEQ C29_Z
+	DEC Coop_Timer
+	BNE C29_Z
+	LDA #$00
+	STA Coop_Suit
+	JSR C29_Spawn
+	LDA #$01
+	STA Coop_P2Alive
+C29_Z:
+	LDA #$00
+	RTS
+C29_P1b:
+	LDA <Pad_Holding
+	STA Coop_SvH
+	LDA <Pad_Input
+	STA Coop_SvI
+	LDA Coop_Role
+	BNE C29_P1c
+	; main = pad 1, partner = pad 2
+	LDA <Controller2
+	AND #$CF
+	STA <Pad_Holding
+	LDA <Controller2Press
+	AND #$CF
+	STA <Pad_Input
+	LDA #$01
+	RTS
+C29_P1c:
+	; main = pad 2, partner = pad 1
+	LDA <Controller1
+	AND #$CF
+	STA <Pad_Holding
+	LDA <Controller1Press
+	AND #$CF
+	STA <Pad_Input
+	LDA #$01
+	RTS
+
+; ---------- create / respawn the 2nd player at the main player's position ----------
+C29_Spawn:
+	LDA <Player_XHi
+	STA Coop_T0
+	LDA <Player_YHi
+	STA Coop_T1
+	LDA <Player_X
+	STA Coop_T2
+	LDA <Player_Y
+	STA Coop_T3
+	LDX #(COOP_SAVESZ-1)
+	LDA #$00
+C29_Clr:
+	STA Coop_Save,X
+	DEX
+	BPL C29_Clr
+	JSR Coop_Swap		; live = blank, stored = main player
+	LDA Coop_T0
+	STA <Player_XHi
+	LDA Coop_T1
+	STA <Player_YHi
+	LDA Coop_T2
+	STA <Player_X
+	LDA Coop_T3
+	STA <Player_Y
+	LDA Coop_Suit
+	STA <Player_Suit
+	LDA #$40
+	STA <Player_FlipBits
+	LDA #$01
+	STA <Player_InAir
+	LDA #$60
+	STA Player_FlashInv
+	JSR Coop_Swap		; main player restored
+	RTS
+
+; ---------- handle deaths flagged during the frame ----------
+C29_Resolve:
+	LDA Coop_DeadNow
+	BEQ C29_R1
+	LDA #$00
+	STA Coop_DeadNow
+	STA Coop_P2Alive
+	LDA #$78
+	STA Coop_Timer
+	LDA Level_PipeMove
+	ORA <Player_IsDying
+	BNE C29_R1
+	STA Event_Countdown
+C29_R1:
+	LDA Coop_SwapPend
+	BEQ C29_RRet
+	LDA #$00
+	STA Coop_SwapPend
+	LDA Coop_P2Alive
+	BEQ C29_RRet
+	; the main player "died" while the 2nd one lives: swap roles
+	LDA #$00
+	STA <Player_IsDying
+	STA Event_Countdown
+	LDX #$28
+	LDY #$06
+	LDA #$F8
+C29_Hm:
+	STA Sprite_RAM,X
+	INX
+	INX
+	INX
+	INX
+	DEY
+	BNE C29_Hm
+	JSR Coop_Swap
+	LDA Coop_Role
+	EOR #$01
+	STA Coop_Role
+	LDA #$00
+	STA Coop_P2Alive
+	LDA #$78
+	STA Coop_Timer
+C29_RRet:
+	RTS
+
+; ---------- mode 2: end of frame ----------
+C29_Post:
+	LDA Coop_On
+	BNE C29_Pgo
+	RTS
+C29_Pgo:
+	LDA Coop_Ran
+	BEQ C29_Pn
+	LDA #$00
+	STA Coop_Ran
+	LDA Coop_Save+12
+	STA World_Map_Power+1
+	LDA Coop_SvH
+	STA <Pad_Holding
+	LDA Coop_SvI
+	STA <Pad_Input
+	; 2nd player sprites (OAM $00-$17) use sprite palette 1
+	LDX #$00
+C29_At:
+	LDA Sprite_RAM+2,X
+	AND #$FC
+	ORA #$01
+	STA Sprite_RAM+2,X
+	INX
+	INX
+	INX
+	INX
+	CPX #$18
+	BNE C29_At
+	; only one CHR bank can hold player graphics: alternate when they differ
+	LDA Coop_BankMain
+	CMP Coop_BankP2
+	BEQ C29_Pn
+	LDA <Counter_1
+	AND #$01
+	BNE C29_Odd
+	LDA Coop_BankMain
+	STA PatTable_BankSel+2
+	LDX #$00
+	BEQ C29_Hd
+C29_Odd:
+	LDX #$28
+C29_Hd:
+	LDY #$06
+	LDA #$F8
+C29_H1:
+	STA Sprite_RAM,X
+	INX
+	INX
+	INX
+	INX
+	DEY
+	BNE C29_H1
+C29_Pn:
+	JSR C29_Resolve
+	; keep sprite palette 1 = Luigi green
+	LDA #$2A
+	STA Palette_Buffer+$15
+	LDA #$36
+	STA Palette_Buffer+$16
+	LDA #$0F
+	STA Palette_Buffer+$17
+	LDA <Counter_1
+	AND #$07
+	BNE C29_Ret2
+	LDX Graphics_BufCnt
+	CPX #$30
+	BCS C29_Ret2
+	LDA #$3F
+	STA Graphics_Buffer,X
+	LDA #$15
+	STA Graphics_Buffer+1,X
+	LDA #$03
+	STA Graphics_Buffer+2,X
+	LDA #$2A
+	STA Graphics_Buffer+3,X
+	STA Palet
+... (truncated)
+
+cd /tmp/w && (git clone -q --depth 1 https://github.com/captainsouthbird/smb3.git dis; git clone -q --depth 1 https://github.com/camsaul/nesasm.git; ls dis nesasm) 2>&1 | head -30; which gcc make
+
+dis:
+CHR
+PRG
+README.md
+game.xml
+icons
+musconv.xml
+nesasm.exe
+smb3.asm
+
+nesasm:
+README.md
+beagle_bros_6502_reference.png
+changelog.txt
+cpu_instructions.txt
+ines_header_format.txt
+nes_technical_documentation.txt
+source
+usage.txt
+/usr/bin/gcc
+/usr/bin/make
+
+cd /tmp/w && (cd nesasm/source && make 2>&1 | tail -3; ls) && mkdir -p out && python3 proj/public/rom-hack/build.py /tmp/w/dis /tmp/w/nesasm/source/nesasm smb3.nes out 2>&1 | tail -10; ls out
+
+gcc -O4 -Wall -o mml.o -c mml.c
+gcc -O4 -Wall -o nes.o -c nes.c
+gcc -o ../nesasm  main.o input.o assemble.o expr.o code.o command.o macro.o func.o proc.o symbol.o pcx.o output.o crc.o pce.o map.o mml.o nes.o
+Makefile
+assemble.c
+assemble.o
+code.c
+code.o
+command.c
+command.o
+crc.c
+crc.o
+defs.h
+expr.c
+expr.h
+expr.o
+externs.h
+func.c
+func.o
+input.c
+input.o
+inst.h
+macro.c
+macro.o
+main.c
+main.o
+map.c
+map.o
+mml.c
+mml.o
+nes.c
+nes.h
+nes.o
+output.c
+output.o
+pce.c
+pce.h
+pce.o
+pcx.c
+pcx.o
+proc.c
+proc.o
+protos.h
+symbol.c
+symbol.o
+vars.h
+    r = subprocess.run([nesasm, "smb3.asm"], cwd=W, capture_output=True, text=True)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.11/subprocess.py", line 548, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.11/subprocess.py", line 1024, in __init__
+    self._execute_child(args, executable, preexec_fn, close_fds,
+  File "/usr/lib/python3.11/subprocess.py", line 1901, in _execute_child
+    raise child_exception_type(errno_num, err_msg, err_filename)
+FileNotFoundError: [Errno 2] No such file or directory: '/tmp/w/nesasm/source/nesasm'
+w
+
+cd /tmp/w/proj && cat src/nes/useEmulator.ts && sed -n 1,80p src/App.tsx
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { NES, Controller } from "jsnes";
+import type { ButtonKey } from "jsnes";
+
+type Btn = ButtonKey;
+const KEYMAP: Record<string, [1 | 2, Btn]> = {
+  // Player 1
+  ArrowUp: [1, Controller.BUTTON_UP],
+  ArrowDown: [1, Controller.BUTTON_DOWN],
+  ArrowLeft: [1, Controller.BUTTON_LEFT],
+  ArrowRight: [1, Controller.BUTTON_RIGHT],
+  KeyZ: [1, Controller.BUTTON_B],
+  KeyX: [1, Controller.BUTTON_A],
+  ShiftRight: [1, Controller.BUTTON_SELECT],
+  Enter: [1, Controller.BUTTON_START],
+  // Player 2
+  KeyW: [2, Controller.BUTTON_UP],
+  KeyS: [2, Controller.BUTTON_DOWN],
+  KeyA: [2, Controller.BUTTON_LEFT],
+  KeyD: [2, Controller.BUTTON_RIGHT],
+  KeyC: [2, Controller.BUTTON_B],
+  KeyV: [2, Controller.BUTTON_A],
+  Digit1: [2, Controller.BUTTON_SELECT],
+  Digit2: [2, Controller.BUTTON_START],
+};
+
+const PAD_MAP: [number, Btn][] = [
+  [0, Controller.BUTTON_A],
+  [2, Controller.BUTTON_B],
+  [1, Controller.BUTTON_B],
+  [8, Controller.BUTTON_SELECT],
+  [9, Controller.BUTTON_START],
+  [12, Controller.BUTTON_UP],
+  [13, Controller.BUTTON_DOWN],
+  [14, Controller.BUTTON_LEFT],
+  [15, Controller.BUTTON_RIGHT],
+];
+
+export function useEmulator(canvasRef: React.RefObject<HTMLCanvasElement | null>) {
+  const nesRef = useRef<NES | null>(null);
+  const runningRef = useRef(false);
+  const pausedRef = useRef(false);
+  const mutedRef = useRef(false);
+  const stateRef = useRef<unknown>(null);
+  const audioRef = useRef<{
+    ctx: AudioContext;
+    l: Float32Array;
+    r: Float32Array;
+    w: number;
+    rd: number;
+  } | null>(null);
+  const padState = useRef<boolean[][]>([[], []]);
+  const [running, setRunning] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [hasState, setHasState] = useState(false);
+  const [pads, setPads] = useState<string[]>([]);
+
+  const setupAudio = useCallback(() => {
+    if (audioRef.current) {
+      audioRef.current.ctx.resume();
+      return;
+    }
+    const ctx = new AudioContext();
+    const SIZE = 16384;
+    const a = { ctx, l: new Float32Array(SIZE), r: new Float32Array(SIZE), w: 0, rd: 0 };
+    const node = ctx.createScriptProcessor(1024, 0, 2);
+    node.onaudioprocess = (e) => {
+      const L = e.outputBuffer.getChannelData(0);
+      const R = e.outputBuffer.getChannelData(1);
+      for (let i = 0; i < L.length; i++) {
+        if (a.rd !== a.w && !mutedRef.current) {
+          L[i] = a.l[a.rd];
+          R[i] = a.r[a.rd];
+          a.rd = (a.rd + 1) % SIZE;
+        } else {
+          L[i] = 0;
+          R[i] = 0;
+          if (mutedRef.current) a.rd = a.w;
+        }
+      }
+    };
+    node.connect(ctx.destination);
+    audioRef.current = a;
+  }, []);
+
+  const start = useCallback(
+    (romBytes: Uint8Array) => {
+      const canvas = canvasRef.current!;
+      const ctx = canvas.getContext("2d")!;
+      const img = ctx.createImageData(256, 240);
+      const buf32 = new Uint32Array(img.data.buffer);
+      setupAudio();
+
+      const nes = new NES({
+        onFrame: (fb: Uint32Array) => {
+          for (let i = 0; i < 256 * 240; i++) buf32[i] = 0xff000000 | fb[i];
+          ctx.putImageData(img, 0, 0);
+        },
+        onAudioSample: (l: number, r: number) => {
+          const a = audioRef.current;
+          if (!a) return;
+          const SIZE = a.l.length;
+          a.l[a.w] = l;
+          a.r[a.w] = r;
+          a.w = (a.w + 1) % SIZE;
+          if (a.w === a.rd) a.rd = (a.rd + 1) % SIZE;
+        },
+        sampleRate: audioRef.current?.ctx.sampleRate ?? 44100,
+      });
+
+      let bin = "";
+      const CH = 0x8000;
+      for (let i = 0; i < romBytes.length; i += CH) {
+        bin += String.fromCharCode(...romBytes.subarray(i, i + CH));
+      }
+      nes.loadROM(bin);
+      nesRef.current = nes;
+      stateRef.current = null;
+      setHasState(false);
+      pausedRef.current = false;
+      setPaused(false);
+      runningRef.current = true;
+      setRunning(true);
+    },
+    [canvasRef, setupAudio]
+  );
+
+  // main loop
+  useEffect(() => {
+    let raf = 0;
+    let last = performance.now();
+    let acc = 0;
+    const STEP = 1000 / 60.0988;
+    const loop = (now: number) => {
+      raf = requestAnimationFrame(loop);
+      const nes = nesRef.current;
+      acc += Math.min(now - last, 100);
+      last = now;
+      if (!nes || !runningRef.current || pausedRef.current) {
+        acc = 0;
+        return;
+      }
+      // gamepads
+      const gps = navigator.getGamepads ? navigator.getGamepads() : [];
+      for (let pi = 0; pi < 2; pi++) {
+        const gp = gps[pi];
+        if (!gp) continue;
+        const cur: boolean[] = [];
+        PAD_MAP.forEach(([bi, btn]) => {
+          if (gp.buttons[bi]?.pressed) cur[btn] = true;
+        });
+        const ax = gp.axes[0] ?? 0;
+        const ay = gp.axes[1] ?? 0;
+        if (ax < -0.5) cur[Controller.BUTTON_LEFT] = true;
+        if (ax > 0.5) cur[Controller.BUTTON_RIGHT] = true;
+        if (ay < -0.5) cur[Controller.BUTTON_UP] = true;
+        if (ay > 0.5) cur[Controller.BUTTON_DOWN] = true;
+        const prev = padState.current[pi];
+        for (let b = 0 as ButtonKey; b < 8; b++) {
+          if (!!cur[b] !== !!prev[b]) {
+            if (cur[b]) nes.buttonDown((pi + 1) as 1 | 2, b);
+            else nes.buttonUp((pi + 1) as 1 | 2, b);
+          }
+        }
+        padState.current[pi] = cur;
+      }
+      let n = 0;
+      while (acc >= STEP && n < 3) {
+        nes.frame();
+        acc -= STEP;
+        n++;
+      }
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+
+  // keyboard
+  useEffect(() => {
+    const handler = (down: boolean) => (e: KeyboardEvent) => {
+      const m = KEYMAP[e.code];
+      if (!m) return;
+      e.preventDefault();
+      const nes = nesRef.current;
+      if (!nes) return;
+      if (down) nes.buttonDown(m[0], m[1]);
+      else nes.buttonUp(m[0], m[1]);
+    };
+    const d = handler(true);
+    const u = handler(false);
+    window.addEventListener("keydown", d);
+    window.addEventListener("keyup", u);
+    return () => {
+      window.removeEventListener("keydown", d);
+      window.removeEventListener("keyup", u);
+    };
+  }, []);
+
+  // gamepad names
+  useEffect(() => {
+    const upd = () => {
+      const g = navigator.getGamepads ? Array.from(navigator.getGamepads()) : [];
+      setPads(g.filter(Boolean).slice(0, 2).map((x) => x!.id.slice(0, 40)));
+    };
+    upd();
+    window.addEventListener("gamepadconnected", upd);
+    window.addEventListener("gamepaddisconnected", upd);
+    return () => {
+      window.removeEventListener("gamepadconnected", upd);
+      window.removeEventListener("gamepaddisconnected", upd);
+    };
+  }, []);
+
+  const togglePause = () => {
+    pausedRef.current = !pausedRef.current;
+    setPaused(pausedRef.current);
+  };
+  const toggleMute = () => {
+    mutedRef.current = !mutedRef.current;
+    setMuted(mutedRef.current);
+  };
+  const saveState = () => {
+    if (!nesRef.current) return;
+    stateRef.current = nesRef.current.toJSON();
+    setHasState(true);
+  };
+  const loadState = () => {
+    if (!nesRef.current || !stateRef.current) return;
+    nesRef.current.fromJSON(stateRef.current as never);
+  };
+
+  return { start, running, paused, muted, hasState, pads, togglePause, toggleMute, saveState, loadState };
+}
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useEmulator } from "./nes/useEmulator";
+import { applyIps } from "./nes/ips";
+import { COOP_IPS_B64 } from "./nes/coopPatch";
+
+const ROM_URL =
+  "https://raw.githubusercontent.com/ahmedger063-maker/NES/main/Super%20Mario%20Bros.%203%20%28USA%29.nes";
+const EXPECTED_SIZE = 393232;
+
+const coopPatch = () => Uint8Array.from(atob(COOP_IPS_B64), (c) => c.charCodeAt(0));
+
+const P1 = [
+  ["↑ ↓ ← →", "الاتجاهات"],
+  ["Z", "B  (جري / نار)"],
+  ["X", "A  (قفز)"],
+  ["Enter", "Start"],
+  ["Right Shift", "Select"],
+];
+const P2 = [
+  ["W A S D", "الاتجاهات"],
+  ["C", "B  (جري / نار)"],
+  ["V", "A  (قفز)"],
+  ["2", "Start"],
+  ["1", "Select"],
+];
+
+function download(bytes: Uint8Array, name: string) {
+  const url = URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer]));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+function KeyTable({ title, color, rows }: { title: string; color: string; rows: string[][] }) {
+  return (
+    <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+      <h3 className={"font-bold mb-3 " + color}>{title}</h3>
+      <ul className="space-y-1.5 text-sm">
+        {rows.map(([k, v]) => (
+          <li key={k} className="flex items-center justify-between gap-2">
+            <span className="text-zinc-300">{v}</span>
+            <kbd className="px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-xs font-mono" dir="ltr">
+              {k}
+            </kbd>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+export default function App() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const emu = useEmulator(canvasRef);
+  const [rom, setRom] = useState<{ name: string; bytes: Uint8Array } | null>(null);
+  const [coop, setCoop] = useState(true);
+  const [status, setStatus] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [playing, setPlaying] = useState("");
+
+  const fetchRom = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    setStatus("جاري تحميل اللعبة من مستودع GitHub ...");
+    try {
+      const r = await fetch(ROM_URL);
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const bytes = new Uint8Array(await r.arrayBuffer());
+      setRom({ name: "Super Mario Bros. 3 (USA).nes", bytes });
+      setStatus("تم تحميل الـ ROM من GitHub ✔");
+    } catch {
+      setStatus("");
+      setError("تعذر التحميل من GitHub، اختر ملف الـ ROM من جهازك بالزر في الجانب.");
+    } finally {
+      setLoading
+... (truncated)
+
+cd /tmp/w && python3 proj/public/rom-hack/build.py /tmp/w/dis /tmp/w/nesasm/nesasm smb3.nes out 2>&1 | tail -10; ls out; cmp out/smb3-coop.nes smb3.nes | head -1; python3 - <<'E' import base64,re s=open('/tmp/w/proj/src/nes/coopPatch.ts').read() b=re.search(r'"([A-Za-z0-9+/=]+)"',s).group(1) print(base64.b64decode(b)==open('/tmp/w/out/smb3-coop.ips','rb').read()) E
+
+sizes {'Coop_A': 126, 'Coop_B': 103, 'Coop_C': 66, 'Coop29': 725} A@ 0xe240 B@ 0xe90f C@ 0x9fb6 M@ 0xc5ea
+IPS bytes 1124 records 13
+smb3-coop.ips
+smb3-coop.nes
+syms.json
+w
+out/smb3-coop.nes smb3.nes differ: char 6218, line 61
+True
+
+cd /tmp/w && mkdir -p h && cd h && npm init -y >/dev/null && npm i jsnes pngjs 2>&1 | tail -2; python3 -c "import PIL;print('pil')"; ls /tmp/w/dis/PRG | head -50; grep -n "Counter_1\b" /tmp/w/dis/PRG/prg030.asm | head
+
+
+found 0 vulnerabilities
+levels
+maps
+objects
+prg000.asm
+prg001.asm
+prg002.asm
+prg003.asm
+prg004.asm
+prg005.asm
+prg006.asm
+prg007.asm
+prg008.asm
+prg009.asm
+prg010.asm
+prg011.asm
+prg012.asm
+prg013.asm
+prg014.asm
+prg015.asm
+prg016.asm
+prg017.asm
+prg018.asm
+prg019.asm
+prg020.asm
+prg021.asm
+prg022.asm
+prg023.asm
+prg024.asm
+prg025.asm
+prg026.asm
+prg027.asm
+prg028.asm
+prg029.asm
+prg030.asm
+prg031.asm
+2227:	LDA <Counter_1
+2278:	LDA <Counter_1
+2297:	LDA <Counter_1
+
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+ModuleNotFoundError: No module named 'PIL'
+
+cd /tmp/w/dis/PRG && grep -n "Counter_1\|Player_DoGameplay\|^IntNMI\|^GameLoop\|Level_Initialize:\|Update_Select\|UpdSel_" prg030.asm | head -50; grep -n "Counter_1" ../smb3.asm | head
+
+519:	STA Update_Select	 ; Update_Select = $20 (Title Screen)
+557:	; Stop Update_Select activity temporarily while we initialize
+558:	INC UpdSel_Disable
+584:	STA UpdSel_Disable 	; Stop Update_Select activity
+600:	; Update_Select = $C0
+602:	STA Update_Select
+877:	STA Update_Select	; Update_Select = $C0 (Normal)
+885:	; Resume Update_Select activity
+887:	STA UpdSel_Disable
+997:	; Stop Update_Select activity temporarily
+998:	INC UpdSel_Disable
+1083:	STA Update_Select		; Update_Select = 0
+1143:	; The actual border rendering occurs in the interrupt's "Update_Select" routine
+1230:	; Stop Update_Select activity temporarily
+1231:	INC UpdSel_Disable
+1479:	; Update_Select = $C0
+1481:	STA Update_Select
+1487:	; Resume Update_Select activity
+1488:	STA UpdSel_Disable
+1512:	; Update_Select = $C0
+1514:	STA Update_Select
+1584:	; Update_Select = $C0
+1586:	STA Update_Select
+1592:	; Resume Update_Select activity
+1593:	STA UpdSel_Disable
+1665:	STX Update_Select	; Set Update_Select
+1738:	STA UpdSel_Disable	; Resume Update_Select activity
+1878:	STA Update_Select	; Insist (again!) that Update_Select = 0
+1980:	STX Update_Select	 ; Set Update_Select as appropriate
+2136:	; Stop Update_Select activity temporarily
+2137:	INC UpdSel_Disable
+2227:	LDA <Counter_1
+2278:	LDA <Counter_1
+2297:	LDA <Counter_1
+2444:	JSR Player_DoGameplay	 ; Does just about everything that makes the Player in gameplay mode!
+2597:	; Stop Update_Select activity temporarily
+2598:	INC UpdSel_Disable
+2632:	STA Update_Select	 ; Update_Select = $20 (Title Screen... or ending in this case)
+2653:	STA Update_Select	; Update_Select = $C0 (Normal)
+2669:	; Resume Update_Select activity
+2671:	STA UpdSel_Disable
+2751:	STA Update_Select	; Update_Select = $C0 (Normal)
+3068:	STA Update_Select	; Update_Select = $C0 (Normal)
+3253:	; Update_Select = $C0
+3255:	STA Update_Select
+3282:	; Resume Update_Select activity
+3284:	STA UpdSel_Disable
+368:	Counter_1:		.ds 1	; This value simply increments every frame, used for timing various things
+
+cd /tmp/w/dis/PRG && grep -n "Counter_1\|Counter_1 " *.asm | head -5; grep -rn "Counter_1 " --include=*.asm .. | head -3; grep -n "Player_Update:" -A60 prg008.asm | head -150
+
+prg000.asm:1896:	AND <Counter_1
+prg000.asm:2425:	ADD <Counter_1 
+prg000.asm:2589:	ADD <Counter_1 
+prg000.asm:2680:	LDA <Counter_1
+prg000.asm:4223:	ADD <Counter_1	
+../PRG/prg000.asm:2425:	ADD <Counter_1 
+../PRG/prg000.asm:2589:	ADD <Counter_1 
+../PRG/prg000.asm:4781:	BEQ PRG000_D67B	 ; If Counter_1 masked by value is zero, jump to PRG000_D67B
+794:Player_Update:
+795-	LDA Player_QueueSuit
+796-	BEQ PRG008_A3FA	 ; If we don't have a suit change queued, jump to PRG008_A3FA
+797-
+798-	CMP #$0f
+799-	BLS PRG008_A3EC	 ; If Player_QueueSuit < $0F (statue enable), jump to PRG008_A3EC
+800-
+801-	CMP #$80
+802-	BNE PRG008_A3DC	 ; If Player_QueueSuit <> $80 (Kuribo's shoe), jump to PRG008_A3DC
+803-
+804-	; Kuribo's shoe enable!
+805-	INC Player_Kuribo	; Set the Player_Kuribo flag
+806-	BNE PRG008_A3F2	 ; Jump (expectedly always) to PRG008_A3F2
+807-
+808-PRG008_A3DC:
+809-	CMP #$40
+810-	BEQ PRG008_A3E7	 ; If Player_QueueSuit = $40 (make a splash), jump to PRG008_A3E7
+811-
+812-	LDA #$c0
+813-	STA Player_Statue	; Player_Statue = $C0
+814-	BNE PRG008_A3F2	 	; Jump (technically always) to PRG008_A3F2
+815-
+816-PRG008_A3E7:
+817-	INC Player_InWater	; Set "in water" flag
+818-	BNE PRG008_A3F2	 	; Jump (technically always) to PRG008_A3F2
+819-
+820-PRG008_A3EC:
+821-	; Suit queue
+822-	AND #$0f
+823-	TAY	
+824-	DEY		 ; Y = Player_QueueSuit - 1
+825-	STY <Player_Suit ; Store into Player_Suit
+826-
+827-PRG008_A3F2:
+828-	LDA #$00
+829-	STA Player_QueueSuit	  ; Clear Player_QueueSuit
+830-
+831-	JSR Level_SetPlayerPUpPal ; Set power up's correct palette
+832-
+833-PRG008_A3FA:
+834-	LDA <Player_IsDying
+835-	ORA Player_HaltTick
+836-	BNE PRG008_A472	 ; If gameplay is halted by Player_HaltTicks OR Player is dying, jump to PRG008_A472
+837-
+838-	; Non-halted gameplay normal flow...
+839-
+840-	LDA Level_GetWandState
+841-	CMP #$03
+842-	BGS PRG008_A472 	; If Level_GetWandState >= 3 (got the wand!), jump to PRG008_A472
+843-
+844-	LDA Player_AboveTop
+845-	BNE PRG008_A427	 ; If Player_AboveTop <> 0 (Player is above the top of screen), jump to PRG008_A427
+846-
+847-	; "Fall in a pit and die"!
+848-	LDA <Player_SpriteY
+849-	AND #$F0
+850-	CMP #$c0
+851-	BNE PRG008_A427	 ; If Player_SpriteY < $C0 && Player_SpriteY > $CF, jump to PRG008_A427
+852-
+853-	; Fell in a pit and died
+854-	LDA #PLAYERSUIT_SMALL
+
+cd /tmp/w/dis/PRG && sed -n 854,1100p prg008.asm
+
+	LDA #PLAYERSUIT_SMALL
+	STA <Player_Suit ; Player_Suit = PLAYERSUIT_SMALL
+
+	JSR Player_Die	 ; Begin death sequence
+
+	; This jumps the initial part of the death sequence
+	LDA #$c0
+	STA Event_Countdown ; Event_Countdown = $C0
+	LDA #$02
+	STA <Player_IsDying	; Player_IsDying = 2 (already dropped off screen)
+
+	BNE PRG008_A472	 	; Jump (technically always) to PRG008_A472
+
+PRG008_A427:
+	LDA Debug_Flag
+	CMP #$80
+	BEQ PRG008_A45A	 ; If debug mode is enabled, jump to PRG008_A45A
+
+	LDA Level_TimerEn
+	AND #$7f
+	BNE PRG008_A472	 ; If the clock is disabled, jump to PRG008_A472
+
+	LDA Level_TimerMSD
+	ORA Level_TimerMid
+	ORA Level_TimerLSD
+	BNE PRG008_A45A	 ; If there's some sort of time left, jump to PRG008_A45A
+
+	; TIME UP!
+	JSR Player_Die	 ; Begin death sequence
+
+	LDA #$03
+	STA <Player_IsDying	 ; Player_IsDying = 3 (Death due to TIME UP)
+
+	; I think this will hide any Player masking sprites (e.g. from pipe usage)
+	; Not sure if the Player could die when a pipe is activated or not?
+	LDA #$ff
+	STA <Pipe_PlayerX ; Pipe_PlayerX = $FF
+	STA <Pipe_PlayerY ; Pipe_PlayerY = $FF
+
+PRG008_A44D:
+	LDA #$01	 
+	STA Player_QueueSuit	 ; Queue change to small (superfluous, Player_Die sets it to 1)
+
+	LDA #$50	 ; Event_Countdown to be set to $50
+
+	STA Event_Countdown
+	JMP PRG008_A472	 	; Jump to PRG008_A472
+
+PRG008_A45A:
+	; Still have time left OR in debug mode...
+
+	LDA <Player_SpriteX
+	CMP #$f8
+	BLT PRG008_A472	 ; Intended meaning: If Player_SpriteX > -8, jump to PRG008_A472
+
+	; Player_SpriteX has been pushed too far left! Assumed crushed!
+	; (Except in Vertical levels or if the level was completed)
+
+	LDA Level_7Vertical
+	ORA Player_EndLevel
+	BNE PRG008_A472	 ; If either a vertical level or the level was completed, jump to PRG008_A472
+
+	; Player was crushed!
+
+	JSR Player_Die	 ; Begin death sequence
+
+	LDA #$01
+	STA <Player_IsDying	 ; Player_IsDying = 1 (superfluous, Player_Die sets it to 1)
+
+	JMP PRG008_A44D	 ; Jump to PRG008_A44D
+
+PRG008_A472:
+	; The following are always called, dead or alive...
+
+	JSR Player_DrawAndDoActions29	; Draw Player and perform reactions to various things (coin heaven, pipes, etc lots more)
+	JSR Player_ControlJmp	 	; Controllable actions
+	JSR Player_PowerUpdate	 	; Update "Power Meter"
+	JSR Player_DoScrolling	 	; Scroll relative to Player against active rules
+	JSR AScrlURDiag_HandleWrap 	; Handle the diagonal autoscroller wrapping
+	JSR Player_DetectSolids		; Handle solid tiles, including slopes if applicable
+	JSR Player_TailAttack_HitBlocks	; Do Tail attack against blocks
+	JSR Player_DoSpecialTiles	; Handle unique-to-style tiles!
+	JSR Player_DoVibration		; Shake the screen when required to do so!
+	JSR Player_SetSpecialFrames	; Set special Player frames
+	JSR Player_Draw29	 	; ... and if you get through all that, draw the Player!!
+
+	LDA #$00
+	STA Player_XVelAdj	 ; Player_XVelAdj = 0
+
+	RTS		 ; Return
+
+VibrationOffset:
+	.byte 0,  2,  3,  1	; For when 0 >= Vert_Scroll >= $7F
+	.byte 0, -2, -3, -1	; For when $80 >= Vert_Scrol >= $FF
+
+	; Simple function which updates the "Shake" effect from something heavy
+Player_DoVibration:
+	LDA Level_Vibration	 
+	BEQ PRG008_A4BE		; If level is NOT vibrating, jump to PRG008_A4BE
+
+	DEC Level_Vibration	 ; Level_Vibration--
+	AND #$03	 	; Cap 0 - 3
+
+	LDY <Vert_Scroll
+	BPL PRG008_A4B1	 ; If Vert_Scroll < $80, jump to PRG008_A4B1
+
+	ORA #$04	 ; Otherwise, use value 4 - 7
+
+PRG008_A4B1:
+	TAY		 	; index value -> 'Y'
+	LDA VibrationOffset,Y	; Get offset 
+	PHA		 	; Save it
+	ADD Level_VertScroll	
+	STA Level_VertScroll	; Level_VertScroll += offset
+	PLA		 	; Restore it
+
+PRG008_A4BE:
+	STA Vert_Scroll_Off	 ; Update Vert_Scroll_Off
+	RTS		 ; Return
+
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+; Player_PowerUpdate
+;
+; Handles updating the "Power Meter" as appropriate,
+; and plays the annoying "ringing" noise :)
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+Player_PowerUpdate:
+	LDY Player_FlyTime	 
+	BEQ PRG008_A4E4	 ; If Player is not flying (or at least high-speed jumping), jump to PRG008_A4E4
+
+	CPY #$ff
+	BEQ Sound_FullPowerRing	 ; If Player_FlyTime = $FF (P-Wing active), jump to Sound_FullPowerRing
+
+	LDA <Counter_1
+	AND #$01
+	BEQ PRG008_A4D5	 ; Every other tick, jump to PRG008_A4D5
+
+	DEY			 
+	STY Player_FlyTime ; Player_FlyTime--
+
+PRG008_A4D5:
+	TYA		 ; Y (Player_FlyTime) -> A 
+	BNE Sound_FullPowerRing	 ; If Player_FlyTime <> 0, jump to Sound_FullPowerRing
+
+	STY Player_Power ; Otherwise, clear Player_Power
+
+Sound_FullPowerRing:
+
+	; Full power ringing sound
+	LDA Sound_QPlayer
+	ORA #SND_PLAYERPOWER
+	STA Sound_QPlayer
+
+	RTS		 ; Return
+
+
+PRG008_A4E4:
+	LDA Player_Power
+	CMP #$7f
+	BNE PRG008_A4F8	 ; If Player_Power <> $7F (max power), jump to PRG008_A4F8
+
+	JSR Sound_FullPowerRing	 ; Play full power ringing sound
+
+	LDA Player_RunFlag
+	BEQ PRG008_A4F8	 ; If Player is not running, jump to PRG008_A4F8
+
+	LDY #$10	 ; Y = $10
+	JMP PRG008_A51A	 ; Jump to PRG008_A51A
+
+PRG008_A4F8:
+	LDA Player_PMeterCnt
+	BNE PRG008_A523	 ; If Player_PMeterCnt <> 0, jump to PRG008_A523
+
+	SEC		 ; Set carry
+	ROL Player_Power ; Player_Power is shifted left 1, its old bit 7 in the carry, and '1' introduced at bit 0
+
+	LDA Player_RunFlag
+	BNE PRG008_A50C	 ; If Player is running, jump to PRG008_A50C
+
+	ROR Player_Power ; Restore Player_Power
+	LSR Player_Power ; Shift it 1 to the right
+
+PRG008_A50C:
+	LDY #$18	 ; Y = $18
+
+	LDA Player_Power
+	BEQ PRG008_A520	 ; If Player_Power = 0, jump to PRG008_A520
+
+	LDA Player_RunFlag
+	BEQ PRG008_A51A	 ; If Player is not running, jump to PRG008_A51A
+
+	LDY #$08	 ; Otherwise, Y = $8
+
+PRG008_A51A:
+	STY Player_PMeterCnt	 ; Set Player_PMeterCnt
+
+	JMP PRG008_A523	 ; Jump to PRG008_A523
+
+PRG008_A520:
+	STA Player_FlyTime ; Clear Player_FlyTime
+
+PRG008_A523:
+
+	LDA #$00
+	STA Player_RunFlag ; Player_RunFlag = 0
+
+	RTS		 ; Return
+
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+; Level_SetPlayerPUpPal
+;
+; Puts the palette required by the Player's current power-up into
+; the graphics buffer.
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+	; Palette colors per power up level -- first byte is never used!
+PowerUp_Palettes:
+	.byte $00, $16, $36, $0F	; 0 - Mario default palette
+	.byte $00, $2A, $36, $0F	; 1 - Luigi default palette
+	.byte $00, $27, $36, $16	; 2 - Fire Flower
+	.byte $00, $00, $00, $00	; 3 - Leaf (Not used, uses 0 or 1 as appropriate)
+	.byte $00, $2A, $36, $0F	; 4 - Frog Suit
+	.byte $00, $17, $36, $0F	; 5 - Tanooki Suit
+	.byte $00, $30, $27, $0F	; 6 - Hammer Suit
+	.byte $00, $00, $10, $0F	; 7 - Tanooki Statue
+
+Level_SetPlayerPUpPal:
+	LDY #$07	 ; Y = 7 (select statue palette)
+	LDA Player_Statue
+	BNE PRG008_A55E	 ; If Player is statue, jump to PRG008_A55E
+
+	LDA <Player_Suit
+	TAY		 ; Y = Player_Suit
+	CMP #PLAYERSUIT_RACCOON 
+	BEQ PRG008_A55B	 ; If Player_Suit = PLAYERSUIT_RACCOON, jump to PRG008_A55B
+
+	CMP #PLAYERSUIT_FIRE	 
+	BGS PRG008_A55E	 ; If Player_Suit >= PLAYERSUIT_FIRE, jump to PRG008_A55E
+
+PRG008_A55B:
+	; If Player_Suit is 0 (small) or 1 (big), we load Y = Player_Current instead!
+	LDY Player_Current
+
+PRG008_A55E:
+	LDX Graphics_BufCnt
+	TXA
+
+cd /tmp/w/dis && grep -n "^\s*Player_[A-Za-z0-9_]*:\s*\.ds\|^\s*Player_[A-Za-z0-9_]*\s*=\|^\s*Player_[A-Za-z0-9_]*:" smb3.asm | head -200; grep -n "\.org\|\.bank" smb3.asm | head -40
+
+728:	Player_WalkFrame:	.ds 1	; relative, not the same as Player_Frame
+778:	Player_XHi:		.ds 1	; Player X Hi 
+799:	Player_YHi:		.ds 1	; Player Y Hi
+801:	Player_X:		.ds 1	; Player X
+809:	Player_Y:		.ds 1	; Player Y
+812:	Player_SpriteX:		.ds 1	; Player's sprite X
+814:	Player_SpriteY:		.ds 1	; Player's sprite Y
+817:	Player_XVel:		.ds 1	; Player's X Velocity (negative values to the left) (max value is $38)
+822:	Player_HaltGame:	.ds 1	; Player is halting game (e.g. dying, shrinking/growing, etc.)
+825:	Player_YVel:		.ds 1	; Player's Y Velocity (negative values upward)
+828:	Player_InAir:		.ds 1	; When set, Player is in the air
+842:	Player_SprWorkL:	.ds 1	; Sprite work address low
+843:	Player_SprWorkH:	.ds 1	; Sprite work address high
+849:	Player_Slopes:		.ds 3	; for sloped levels only (3 bytes allocated, but only one actually used)
+855:	Player_XStart:		.ds 1	; Set to Player's original starting X position (also used to check if level has initialized)
+869:	Player_Suit:		.ds 1
+871:	Player_Frame:		.ds 1	; Player display frame
+872:	Player_FlipBits:	.ds 1	; Set to $00 for Player to face left, Set to $40 for Player to face right
+874:	Player_WagCount:	.ds 1	; after wagging raccoon tail, until this hits zero, holding 'A' keeps your fall rate low
+875:	Player_IsDying:		.ds 1	; 0 = Not dying, 1 = Dying, 2 = Dropped off screen, 3 = Death due to TIME UP
+977:	Player_Power:		.ds 1	; >>>>>>[P] charge level ($7F max)
+1279:	Player_AllowAirJump:	.ds 1	; Counts down to zero, but while set, you can jump in the air
+1280:	Player_XVelAdj:		.ds 1	; Applies additional value to the X Velocity
+1548:	Player_TailCount:	.ds 1	; Determines display frame of tail wag
+1549:	Player_InAir_OLD:	.ds 1	; Stores backup of Player_InAir
+1550:	Player_FireCount:		; Player shoots fireball/hammer, sets sprite frame (shared with Player_FrogHopCnt)
+1551:	Player_FrogHopCnt:	.ds 1	; Counter used for frog hopping along the ground (shared with Player_FireCount)
+1555:	Player_PMeterCnt:	.ds 1	; Tick counter used to count when to increase/decrease Power Meter
+1557:	Player_TailAttack:	.ds 1	; Initiailized to $12; counts down to zero, performs tail attack!
+1587:	Player_AboveTop:	.ds 1	; If Player is above top of level, this is $FF (-1), otherwise it is zero
+1590:	Player_Slide:		.ds 1	; Positive values sliding forward, negative values sliding backward; directly sets Player_XVel
+1592:	Player_UphillFlag:	.ds 1	; When set, Player is walking uphill, and uses speed index value at Player_UphillSpeedIdx
+1596:	Player_Flip:		.ds 1	; Invincibility Somersault is used when set; only works in air, reset on ground
+1599:	Player_KuriboDir:	.ds 1	; While Kuribo's shoe is moving: 0 - Not requesting move, 1 - move right, 2 - move left
+1601:	Player_Grow:		.ds 1	; Tick counter used to animate growth into Super Mario (20 is starting value, or 2f to shrink)
+1602:	Player_FlashInv:	.ds 1	; Player "flashing invincibility" after being hit, counts down to zero
+1603:	Player_StarInv:		.ds 1	; Starman Invincibility counter; full/fatal invincibility, counts down to zero
+1604:	Player_SuitLost:	.ds 1	; Suit lost to hit discard "poof" counter
+1605:	Player_StarOff:		.ds 1	; Starman Invincibility wear-off (the last second or so when it slows and vanishes), counts down to zero
+1606:	Player_HaltTick:	.ds 1	; When non-zero, all action halts until this countdown hits zero
+1607:	Player_Kick:		.ds 1	; Kick frame in use, counts down to zero
+1608:	Player_PipeFace:	.ds 1	; Player forward frame, used for vertical pipe entrance, counts down to zero
+1609:	Player_EndLevel:	.ds 1	; Player's end of level run-off until count down to zero (player will actually wrap around horizontally if too large)
+1655:	Player_SlideRate:	.ds 1	; While Player is sliding, this is added to X Velocity (does not persist, however)
+1659:	Player_IsClimbing:	.ds 1	; Set when Player is climing vine
+1660:	Player_FlipBits_OLD:	.ds 1	; Holds backup of Player_FlipBits
+1661:	Player_HitCeiling:	.ds 1	; Flag set when Player has just hit head off ceiling
+1662:	Player_FlyTime:		.ds 1	; When > 0, Player can fly (for power ups that do so); decrements (unless $FF) to 0
+1663:	Player_IsDucking:	.ds 1	; Set when Player is ducking down
+1664:	Player_WhiteBlkCnt:	.ds 1	; White block counter; counts up while Player is standing on white block and holding down
+1689:	Player_MoveLR:		.ds 1	; 0 - Not moving left/right, 1 - Moving left, 2 - Moving right (reversed from the pad input)
+1691:	Player_WalkAnimTicks:	.ds 1	; Ticks between animation frames of walking; max value varies by Player's X velocity
+1693:	Player_InWater:		.ds 1	; Set for when in water (1 = Regular water specifically, other non-zero values indicate waterfall)
+1694:	Player_SwimCnt:		.ds 1	; Swim counter FIXME Describe better 0-3
+1695:	Player_Kuribo:		.ds 1	; Set for Kuribo's Shoe active
+1696:	Player_QueueSuit:	.ds 1	; Queues a suit change (values like Player_Suit, but add 1, EXCEPT: $0F = Statue enable, $40 = Splash, $80 = Kuribo's Shoe)
+1697:	Player_mGoomba:		.ds 1	; Player is caught by a micro Goomba (jump short)
+1698:	Player_Statue:		.ds 1	; Player is in Tanooki Statue mode; counts down to zero
+1699:	Player_RunFlag:		.ds 1	; Set while Player is actually considered "running" (holding down B and at enough speed; doesn't persist)
+1700:	Player_Bounce:		.ds 1	; Set to cause block bounce (upper 4 bits specifies what kind of block will be bounced)
+1701:	Player_BounceDir:	.ds 1	; Direction of Player bounce -- 0 = Down, 1 = Up, 2 = Left, 3 = Right
+1702:	Player_BounceObj:	.ds 1	; Set if it was a kicked shelled object that hit the bounce block (i.e. don't bounce the Player if the object is the one that hit) 
+1709:	Player_OffScreen:	.ds 1	; Set when Player is completely off screen
+1717:	Player_LowClearance:	.ds 1	; Set when Player is in a "low clearance" situation (big Mario in a single block high tunnel)
+1725:	Player_Behind_En:	.ds 1
+1726:	Player_Behind:		.ds 1	; When non-zero, Player is "behind the scenes" (as by white block)
+1728:	Player_Slippery:	.ds 1	; 0 = Ground is not slippery, 1 = Ground is a little slippery, 2 = Ground is REALLY slippery
+1729:	Player_SandSink:	.ds 1	; Sinking in quicksand! (holds Y when quicksand hit in upper 4 bits, bit 0 sets '0' jumping, '1' sinking)
+1735:	Player_PartDetEn:	.ds 1
+1736:	Player_InPipe:		.ds 1	; Player is going through pipe
+1737:	Player_MushFall:	.ds 1	; Set to 0 when mushroom is to fall to the left, 1 to the right
+1738:	Player_SprOff:		.ds 1	; Player sprite offset (NOTE: Should be multiples of 4, otherwise bad unaligned stuff happens!)
+1904:	Player_IsHolding:	.ds 1	; Set when Player is holding something (animation effect only)
+1905:	Player_ISHolding_OLD:	.ds 1	; Holds onto whether Player WAS holding onto something (so we can be sure to clear Player_IsHolding)
+1922:	Player_UphillSpeedIdx:		; Override when Player_UphillFlag is set (shared with Player_Microgoomba)
+1923:	Player_Microgoomba:	.ds 1	; Microgoomba stuck to Player
+2016:	Player_Score:		.ds 3	; $0715 (H)-$0717 (L) treated as 3-byte integer, with least significant zero on display not part of this value 
+2030:	Player_Current:		.ds 1	; Which Player is currently up (0 = Mario, 1 = Luigi)
+2057:	Player_Lives:		.ds 2	; $0736-$0737 (Mario/Luigi) Player's lives
+2062:	Player_FallToKing:	.ds 2	; $073C-$073D (Mario/Luigi) Player will fall to king when Level_ExitToMap is nonzero (instead of map)
+2085:	Player_XVelFrac:	.ds 1	; X velocity fractional accumulator
+2097:	Player_YVelFrac:	.ds 1	; Y velocity fractional accumulator
+2123:	Player_RescuePrincess:	.ds 1	; Player will jump to the princess rescue when Level_ExitToMap is nonzero (instead of map)
+2478:	Player_NoSlopeStick:	.ds 1	; If set, Player does not stick to slopes (noticeable running downhill)
+2679:	Player_VibeDisable:	.ds 1	; While greater than zero, Player is unable to move (from impact of heavy fellow)
+2680:	Player_TwisterSpin:	.ds 1	; While greater than zero, Player is twirling from sand twister
+2693:	Player_DebugNoHitFlag:	.ds 1	; UNUSED: (Old debug routine) When set, disables getting hurt (would be toggled by pressing SELECT; see PRG000 $C91B)
+336:	.org $00
+420:	.org $23	; NOTE, the following two are also $23/$24
+453:	.org $63	; NOTE, the following two are also $63/$64, bonus game context
+483:	.org $F4
+512:	.org $75	; $75-$F3 is available for this context-dependent situation
+576:	.org $75
+589:	.org $D2
+599:	.org $F4
+606:	.org $75	; $75-$F3 is available for this context-dependent situation
+739:	.org $75	; $75-$F3 is available for this context-dependent situation
+761:	.org $75	; $75-$F3 is available for this context-dependent situation
+774:	.org $75	; $75-$F3 is available for this context-dependent situation
+793:	.org $84	; NOTE, the following two are also $84/$85
+895:	.org $0100
+901:	.org $0160
+911:	.org $0200
+942:	.org $0300
+1072:	; Doing double .org's because of major overlap, but be careful!
+1074:	.org $0447
+1107:	.org $0444
+1137:	.org $0400	; $0400-$04CF (except $0461 and $0462, see "$04xx RAM SOUND/MUSIC ENGINE") is available for this context-dependent situation
+1271:	.org $0400	; $0400-$04CF (except $0461 and $0462, see "$04xx RAM SOUND/MUSIC ENGINE") is available for this context-dependent situation
+1294:	.org $0461
+1303:	.org $04D0
+1471:	.org $0500	; $0500-$05FF is available for this context-dependent situation
+1491:	.org $0500	; $0500-$05FF is available for this context-dependent situation
+1522:	.org $0500	; $0500-$05FF is available for this context-dependent situation
+1537:	.org $0500	; $0500-$05FF is available for this context-dependent situation
+1811:	.org $0600
+1815:	.org $0600
+1951:	.org $0700
+2213:	.org $6800
+2398:	.org $6000
+2967:	.org $7A01
+4652:	.bank 0
+4653:	.org $C000
+4657:	.bank 1
+4658:	.org $A000
+4662:	.bank 2
+4663:	.org $A000
+
+cd /tmp/w && python3 - <<'E' import re,json s=json.load(open('out/syms.json')) tbl=[(0x75,1),(0x87,1),(0x90,1),(0xA2,1),(0xAB,1),(0xB4,1),(0xBD,1),(0xCF,1),(0xD8,1),(0xE6,3),(0xED,5),(0x3DD,1),(0x41F,2),(0x511,3),(0x515,1),(0x517,1),(0x545,2),(0x54F,11),(0x569,1),(0x56B,6),(0x573,12),(0x589,3),(0x58D,1),(0x6A4,2),(0x74D,1),(0x75F,1)] cov=set() for a,l in tbl: for i in range(l): cov.add(a+i) for k,v in sorted(s.items(), key=lambda x:x[1]): if k.startswith('Player_') and v<0x800 and v not in cov: print(k,hex(v)) E
+
+Player_HaltGame 0xce
+Player_SprWorkL 0xe1
+Player_SprWorkH 0xe2
+Player_XStart 0xeb
+Player_WalkFrame 0xec
+Player_AboveTop 0x544
+Player_OffScreen 0x583
+Player_LowClearance 0x585
+Player_Behind_En 0x587
+Player_Behind 0x588
+Player_InPipe 0x58c
+Player_SprOff 0x58e
+Player_Microgoomba 0x6b6
+Player_UphillSpeedIdx 0x6b6
+Player_Score 0x715
+Player_Current 0x726
+Player_Lives 0x736
+Player_FallToKing 0x73c
+Player_RescuePrincess 0x78d
+
+cd /tmp/w/dis/PRG && grep -n "INC <Counter_1\|INC Counter_1\|Counter_1$" *.asm | head; grep -n "^IntReset\|^IntNMI\|^GameLoop\|Wait_For_NMI\|PRG030_8\w*:" prg030.asm | head -5; grep -n "Counter_1" prg031.asm | head
+
+prg000.asm:1896:	AND <Counter_1
+prg000.asm:2680:	LDA <Counter_1
+prg000.asm:4313:	LDA <Counter_1
+prg001.asm:1447:	LDA <Counter_1
+prg001.asm:2063:	LDA <Counter_1
+prg001.asm:3238:	LDA <Counter_1
+prg001.asm:3257:	LDA <Counter_1
+prg001.asm:3302:	LDA <Counter_1
+prg001.asm:3613:	LDA <Counter_1
+prg001.asm:3886:	LDA <Counter_1
+444:IntReset_Part2:
+462:PRG030_8437:
+492:PRG030_845A:
+531:PRG030_84A0:
+563:PRG030_84D1:
+1634:	INC <Counter_1	 ; Simply increments every frame, used for timing
+
+cd /tmp/w/dis/PRG && sed -n 1585,1700p prg030.asm; sed -n 2400,2470p prg030.asm
+
+	LDA #$c0
+	STA Update_Select
+
+	; Set scrolling to absolute top
+	LDA #$00
+	STA <Vert_Scroll
+
+	; Resume Update_Select activity
+	STA UpdSel_Disable
+
+	; Set page @ A000 to 27
+	LDA #27
+	STA PAGE_A000
+	JSR PRGROM_Change_A000
+
+	JSR Setup_PalData	 ; Setup palette data
+
+	; Set bank at A000 to page 26
+	LDA #26
+	STA PAGE_A000
+	JSR PRGROM_Change_A000
+
+	JSR Palette_FadeIn	 ; Fade in palette
+
+PRG030_8AC0:
+	JSR GraphicsBuf_Prep_And_WaitVSync	; VSync
+
+	JSR NSpade_DoGame	 ; Run N-Spade game
+
+	JSR StatusBar_UpdateValues	 ; Update status bar
+
+	LDA <Level_ExitToMap
+	BEQ PRG030_8AC0	 ; If we're not exiting to map, loop N-Spade game
+
+	; Stop music
+	LDA #MUS1_STOPMUSIC
+	STA Sound_QMusic1
+
+	; Set bank at A000 to page 26
+	LDA #26
+	STA PAGE_A000
+	JSR PRGROM_Change_A000
+
+	JSR Palette_FadeOut	 		; Fade out
+
+	JMP PRG030_8FA1	 ; Jump to PRG030_8FA1
+
+PRG030_8AE0:
+	CMP #18
+	BNE PRG030_8AE7	 ; If Level_Tileset <> 18 (2P Vs), jump to PRG030_8AE7
+
+	JMP Do_2PVsChallenge	 ; Jump Do_2PVsChallenge
+
+PRG030_8AE7:
+	; Normal gameplay...
+
+	; Clear Update_Request
+	LDA #$00
+	STA Update_Request
+
+	; Vertical mirroring
+	LDA #$01
+	STA MMC3_MIRROR
+
+	LDA #$02	 ; A = 2
+	LDX #$c0	 ; X = $C0 (Normal style updating)
+
+	LDY Level_7Vertical
+	BEQ PRG030_8B03	 	; If level is NOT a vertical one, jump to PRG030_8B03
+
+	; Level is vertical!
+
+	; Horizontal mirroring
+	LDA #$00
+	STA MMC3_MIRROR
+
+	LDA #$01	 ; A = 1
+	LDX #$80	 ; X = $80 (Vertical style updating)
+
+PRG030_8B03:
+	STX Update_Select	; Set Update_Select
+
+	JSR Video_Do_Update	; Video update
+
+	; Set bank at A000 to page 26
+	LDA #26
+	STA PAGE_A000
+	JSR PRGROM_Change_A000
+
+	JSR StatusBar_Update_Cards	 ; Update status bar cards
+	JSR StatusBar_UpdateValues	 ; Update other status bar stuff
+	JSR StatusBar_Fill_MorL	 	 ; Patch in correct M or L on status bar
+	JSR StatusBar_Fill_World	 ; Fill in correct world number
+
+	LDA #$00		 ; A = 0 (Graphics buffer push)
+	JSR Video_Do_Update	 ; Push through what's in graphics buffer
+
+	JSR Scroll_Dirty_Update	 ; Entering level, do dirty update
+
+	LDA Level_Tileset
+	CMP #15
+	BEQ PRG030_8B6D	 ; If Level_Tileset = 15 (Bonus game intro), jump to PRG030_8B6D
+
+	; Changes pages at A000 and C000 to 26 and 6, respectively
+	LDA #6
+	STA PAGE_C000
+	LDA #26
+	STA PAGE_A000
+	JSR PRGROM_Change_Both2
+
+	JSR LevelLoad_CopyObjectList	 ; Copy in level objects!
+
+	LDX Player_Current
+	LDA Player_FallToKing,X
+	BNE PRG030_8B6D	 	; If Player is bound for king, jump to PRG030_8B6D
+
+PRG030_8EC3:
+	LDA <Horz_Scroll
+	STA <Scroll_Temp	; Scroll_Temp = Horz_Scroll
+	LDA <Horz_Scroll_Hi	; A = Horz_Scroll_Hi
+
+PRG030_8EC9:
+	JSR Scroll_Update_Ranges
+
+PRG030_8ECC:
+	LDA Level_JctCtl	 
+	BEQ PRG030_8EE7	 	; If not junctioning, jump to PRG030_8EE7
+
+	; Level junction!
+
+	; Set page @ A000 to 27
+	LDA #27
+	STA PAGE_A000
+	JSR PRGROM_Change_A000
+	JSR Setup_PalData
+
+	; Set page @ A000 to 26
+	LDA #26
+	STA PAGE_A000
+	JSR PRGROM_Change_A000
+	JMP HandleLevelJunction	; Handle the junction!
+
+PRG030_8EE7:
+	; Not junctioning...
+
+	JSR Scroll_Update
+
+	LDA #$00
+	STA PAGE_C000	 ; Load page 0 @ C000
+
+	LDA #$00
+	STA Level_ScrollDiffH	 ; Level_ScrollDiffH = 0
+	STA Level_ScrollDiffV	 ; Level_ScrollDiffV = 0
+
+	LDA #$08	 
+	STA PAGE_A000	 ; Load page 8 @ A000
+
+	; Change both A000/C000 pages!
+	JSR PRGROM_Change_Both2
+
+	JSR Player_DoGameplay	 ; Does just about everything that makes the Player in gameplay mode!
+
+	LDA <Player_IsDying
+	CMP #$03
+	BEQ PRG030_8F31	 ; If dead due to TIME UP, jump to PRG030_8F31
+
+	; Load page 0 @ C000
+	LDA #$00
+	STA PAGE_C000
+	JSR PRGROM_Change_Both2	 
+
+	JSR Objects_HandleScrollAndUpdate
+
+	; Load page 7 @ A000
+	LDY #$07
+	STY PAGE_A000
+	JSR PRGROM_Change_A000
+
+	JSR Scores_GiveAndDraw	 ; Give point awards and draw score sprites
+
+
+	; Color rotation effects, lava, donut lifts, arrow platforms,
+	; brick busts, water/waterfall visual effects, bubbles, splashes,
+	; pop-up coins, Special Objects, Cannon Fires, Player Projectiles,
+	; and, last but not least (well, maybe least), "shell kill flashes"!
+	JSR Gameplay_UpdateAndDrawMisc
+
+cd /tmp/w/dis/PRG && sed -n 1620,1640p prg030.asm; grep -n "Counter_1" prg031.asm prg030.asm | head; grep -n "Vert_Scroll_Last\|^GraphicsBuf_Prep_And_WaitVSync" prg031.asm | head
+
+	LDA #MUS1_STOPMUSIC
+	STA Sound_QMusic1
+
+	; Set bank at A000 to page 26
+	LDA #26
+	STA PAGE_A000
+	JSR PRGROM_Change_A000
+
+	JSR Palette_FadeOut	 		; Fade out
+
+	JMP PRG030_8FA1	 ; Jump to PRG030_8FA1
+
+PRG030_8AE0:
+	CMP #18
+	BNE PRG030_8AE7	 ; If Level_Tileset <> 18 (2P Vs), jump to PRG030_8AE7
+
+	JMP Do_2PVsChallenge	 ; Jump Do_2PVsChallenge
+
+PRG030_8AE7:
+	; Normal gameplay...
+
+prg031.asm:1634:	INC <Counter_1	 ; Simply increments every frame, used for timing
+prg030.asm:2227:	LDA <Counter_1
+prg030.asm:2278:	LDA <Counter_1
+prg030.asm:2297:	LDA <Counter_1
+
+cd /tmp/w/dis/PRG && sed -n 1560,1700p prg031.asm
+
+	LDA #$00	 	; Reset the graphics buffer
+	STA Graphics_BufCnt	
+	STA Graphics_Buffer	
+
+PRG031_F519:
+	LDA #$00	 
+	STA <Graphics_Queue	 ; Buffer reset (if pending) not needed, we just did it ourselves
+
+PRG031_F51D:
+
+	LDA PPU_STAT	 	; read PPU status to reset the high/low latch
+
+	; Unknown hardware thing?  Is this for synchronization?
+	LDA #$3f	 	; 
+	STA PPU_VRAM_ADDR	; Access PPU address #3Fxx
+	LDA #$00	 	; 
+	STA PPU_VRAM_ADDR	; Access PPU address #3F00 (palettes?)
+	STA PPU_VRAM_ADDR	; 
+	STA PPU_VRAM_ADDR	; Now accessing $0000 (Pattern tables?)
+
+	LDA <PPU_CTL2_Copy	; Get current PPU_CTL2 settings in RAM
+	ORA #$18	; A | 18 (BG + SPR)
+	STA PPU_CTL2	; Sprites/BG are forced to be visible regardless of PPU_CTL2_Copy
+
+	LDA <PPU_CTL1_Mod	
+	ORA #%10101000	; In addition to anything else specified by PPU_CTL1_Mod, Generate VBlank Resets, use 8x16 sprites, sprites use PT2
+	STA PPU_CTL1	; Set above settings
+	LDA PPU_STAT	; read PPU status to reset the high/low latch
+
+	LDA <Horz_Scroll
+	STA PPU_SCROLL	; Horizontal Scroll set
+	LDA <Vert_Scroll
+	ADD Vert_Scroll_Off	; Apply vertical offset (used for??)
+	STA PPU_SCROLL		; Vertical scroll set
+
+	; This sets the status bar scroll fix for everything after the title screen!
+	; At scanline 192, the name table scroll is fixed to always display the status bar
+	LDA #192		; A = 192
+	STA MMC3_IRQCNT		; Store 192 into the IRQ count
+	STA MMC3_IRQLATCH	; Store it into the latch (will be used later)
+	STA MMC3_IRQENABLE	; Start the IRQ counter
+	CLI		; Enable maskable interrupts
+
+PRG031_F55B:
+	; This is a common routine used by variants
+
+	LDA <VBlank_TickEn		 ; Check if VBlank occurred
+	BEQ PRG031_F567	 ; If A = 0, jump to PRG031_F567
+
+	JSR Randomize	 	; Seed the random number generator
+	JSR Read_Joypads	 ; Updates both joypads in RAM
+
+	DEC <VBlank_Tick	 ; Decrement VBlank_Tick
+
+PRG031_F567:
+	; Some jump here instead of F55B
+
+	; *** Bring the sound engine (page 28 and page 29) into ROM
+	LDA #MMC3_8K_TO_PRG_C000	; Changing PRG ROM at C000
+	STA MMC3_COMMAND 		; Set MMC3 command
+	LDA #29	 			; Page 29
+	STA MMC3_PAGE	 		; Set MMC3 page
+
+	LDA #MMC3_8K_TO_PRG_A000	; Changing PRG ROM at A000
+	STA MMC3_COMMAND 		; Set MMC3 command
+	LDA #28	 			; Page 28
+	STA MMC3_PAGE	 		; Set MMC3 page
+
+	; Jump to the sound engine, newly inserted at page A000!
+	JSR Sound_Engine_Begin
+
+	; Change A000/C000 back to whatever they were before the sound engine 
+	JSR PRGROM_Change_Both
+
+	INC <Counter_1	 ; Simply increments every frame, used for timing
+
+	; Not sure what this is for
+	LDA PAGE_CMD
+	STA MMC3_COMMAND
+
+	; Pull (pop) the three temp vars from the stack 
+	PLA
+	STA <Temp_Var3
+	PLA
+	STA <Temp_Var2
+	PLA
+	STA <Temp_Var1
+
+	; This pulls (pops) all the registers from the stack...
+	PLA
+	TAY
+	PLA
+	TAX
+	PLA
+	PLP
+
+	; Fully cleaned up "NMI" interrupt
+	RTI
+
+UpdSel_Vertical:
+
+	; COMPARE TO PRG031_F4E3
+
+	LDA #$00	 ; A = 0
+	STA PPU_CTL2	 ; Hide sprites and bg (most importantly)
+	STA PPU_SPR_ADDR ; Resets to sprite 0 in memory
+	LDA #$02	 ; A = 2
+	STA SPR_DMA	 ; DMA sprites from RAM @ $200 (probably trying to blank them out)
+	JSR PT2_Full_CHRROM_Switch	 ; Set up PT2 (Sprites) CHRROM
+
+	LDA <VBlank_Tick	 
+	BNE PRG031_F5D3	 		; If VBlank_Tick <> 0, jump to PRG031_F5D3
+
+	LDA #MMC3_8K_TO_PRG_A000	; Changing PRG ROM at A000
+	STA MMC3_COMMAND 		; Set MMC3 command
+	LDA #26	 			; Page 26
+	STA MMC3_PAGE	 		; Set MMC3 page
+
+	JSR Scroll_ToVRAM_Apply	 ; Applies Scroll_ToVRAMHi and Scroll_ToVRAMHA updates
+	JSR Video_Misc_Updates	 ; Various updates other than scrolling (palettes, status bar, etc.)
+	JSR TileChng_VRAMCommit	 ; Commit 16x16 tile change to VRAM
+
+	; Set pages at A000 and C000
+	JSR PRGROM_Change_Both
+
+	LDA <Graphics_Queue	
+	BNE PRG031_F5CF	 	; If we don't need to reset the buffer, jump to PRG031_F5CF
+
+	; Reset graphics buffer
+	LDA #$00
+	STA Graphics_BufCnt
+	STA Graphics_Buffer
+
+PRG031_F5CF:
+	LDA #$00	 
+	STA <Graphics_Queue	 ; Graphics Buffer reset
+
+PRG031_F5D3:
+	LDA PPU_STAT	 	; read PPU status to reset the high/low latch
+
+	; Unknown hardware thing?  Is this for synchronization?
+
+cd /tmp/w/h && cat > lib.mjs <<'E' import fs from 'fs'; import {NES, Controller} from 'jsnes'; import {PNG} from 'pngjs'; export const B = {A:Controller.BUTTON_A,B:Controller.BUTTON_B,SEL:Controller.BUTTON_SELECT,START:Controller.BUTTON_START,UP:Controller.BUTTON_UP,DOWN:Controller.BUTTON_DOWN,LEFT:Controller.BUTTON_LEFT,RIGHT:Controller.BUTTON_RIGHT}; export function make(romPath){ let fb=null; const nes=new NES({onFrame:f=>{fb=f.slice()}, onAudioSample:()=>{}}); const rom=fs.readFileSync(romPath); let bin='';for(let i=0;i<rom.length;i+=0x8000)bin+=String.fromCharCode(...rom.subarray(i,i+0x8000)); nes.loadROM(bin); const env={nes, hits:{}, get fb(){return fb}}; return env; } export function ram(nes,a){return nes.cpu.mem[a]} export function png(fb,path){ const p=new PNG({width:256,height:240}); for(let i=0;i<256*240;i++){const c=fb[i];p.data[i*4]=c&255;p.data[i*4+1]=(c>>8)&255;p.data[i*4+2]=(c>>16)&255;p.data[i*4+3]=255;} fs.writeFileSync(path,PNG.sync.write(p)); } // hold: object of {player:{btn:true}} export function press(nes,pl,btn,down){ down?nes.buttonDown(pl,btn):nes.buttonUp(pl,btn); } export function tap(env,pl,btn,hold=4,after=20){ env.nes.buttonDown(pl,btn); run(env,hold); env.nes.buttonUp(pl,btn); run(env,after);} export function run(env,n){ for(let i=0;i<n;i++) env.nes.frame(); } E cat > t1.mjs <<'E' import {make,B,tap,run,png} from './lib.mjs'; const env=make(process.argv[2]); run(env,200); png(env.fb,'/tmp/w/s0.png'); tap(env,1,B.START,4,60); png(env.fb,'/tmp/w/s1.png'); tap(env,1,B.SEL,4,10);png(env.fb,'/tmp/w/s2.png'); E node t1.mjs ../out/smb3-coop.nes && echo ok
+
+ok
+
+Reads2.png
+pwd; mkdir -p shots; cp /tmp/w/s2.png shots/
+
+/home/user/sandbox
+
+Reads2.png
+cd /tmp/w/h && cat > t2.mjs <<'E' import {make,B,tap,run,png} from './lib.mjs'; import fs from 'fs'; import {cpSync} from 'fs'; const rom=process.argv[2], tag=process.argv[3]||'a'; const syms=JSON.parse(fs.readFileSync('/tmp/w/out/syms.json')); const env=make(rom); const nes=env.nes; let fh=0; const addr=syms.Coop_FrameHook; const orig=nes.cpu.emulate.bind(nes.cpu); nes.cpu.emulate=function(){ if(nes.cpu.REG_PC+1===addr) fh++; return orig(); }; run(env,200); tap(env,1,B.SEL,4,10); tap(env,1,B.START,4,150); png(env.fb,`/tmp/w/${tag}_map.png`); tap(env,1,B.A,4,200); // enter level png(env.fb,`/tmp/w/${tag}_l0.png`); console.log('Coop_On',nes.cpu.mem[0x7997],'P2Alive',nes.cpu.mem[0x7999]); run(env,60); fh=0; run(env,120); console.log('framehook per 120 frames',fh); png(env.fb,`/tmp/w/${tag}_l1.png`); E node t2.mjs ../out/smb3-coop.nes a
+
+file:///tmp/w/h/lib.mjs:17
+  for(let i=0;i<256*240;i++){const c=fb[i];p.data[i*4]=c&255;p.data[i*4+1]=(c>>8)&255;p.data[i*4+2]=(c>>16)&255;p.data[i*4+3]=255;}
+                                       ^
+
+TypeError: Cannot read properties of null (reading '0')
+    at png (file:///tmp/w/h/lib.mjs:17:40)
+    at file:///tmp/w/h/t2.mjs:14:1
+    at ModuleJob.run (node:internal/modules/esm/module_job:325:25)
+    at async ModuleLoader.import (node:internal/modules/esm/loader:606:24)
+    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:117:5)
+
+Node.js v20.20.2
+
+Process exited with code 1
+cd /tmp/w/h && grep -n "emulate\|cyclesToHalt" node_modules/jsnes/src/nes.js | head; grep -n "emulate" node_modules/jsnes/src/cpu.js | head -3
+
+18:      emulateSound: true,
+106:      if (!ppu.frameEnded) cpu.emulate(true);
+20:// This file's emulate() method implements the fetch-decode-execute loop for
+22:// opcode byte we just fetched, it tells emulate() everything it needs to
+26://            in the execute phase of emulate().
+
+cd /tmp/w/h && sed -n 85,140p node_modules/jsnes/src/nes.js; grep -n "emulate(" -A40 node_modules/jsnes/src/cpu.js | sed -n 1,80p
+
+
+    this.crashed = false;
+  }
+
+  // The frame loop. Runs CPU instructions until the PPU reaches the start
+  // of VBlank. The CPU is cycle-stepped: every bus access it makes advances
+  // the PPU (3 dots) and the APU (1 cycle), and DMA transfers happen inside
+  // the CPU's read cycles, so all we need to do here is run instructions.
+  frame = () => {
+    if (this.crashed) {
+      throw new Error(
+        "Game has crashed. Call reset() or loadROM() to restart.",
+      );
+    }
+    this.controllers[1].clock();
+    this.controllers[2].clock();
+    this.ppu.startFrame();
+    const cpu = this.cpu;
+    const ppu = this.ppu;
+    try {
+      if (this.mmap === null) return;
+      if (!ppu.frameEnded) cpu.emulate(true);
+      ppu.frameEnded = false;
+      this.papu.flushAudioOutput();
+    } catch (e) {
+      this.crashed = true;
+      throw e;
+    }
+    this.fpsFrameCount++;
+  };
+
+  buttonDown = (controller, button) => {
+    this.controllers[controller].buttonDown(button);
+  };
+
+  buttonUp = (controller, button) => {
+    this.controllers[controller].buttonUp(button);
+  };
+
+  zapperMove = (x, y) => {
+    if (!this.mmap) return;
+    this.mmap.zapperX = x;
+    this.mmap.zapperY = y;
+  };
+
+  zapperFireDown = () => {
+    if (!this.mmap) return;
+    this.mmap.zapperFired = true;
+  };
+
+  zapperFireUp = () => {
+    if (!this.mmap) return;
+    this.mmap.zapperFired = false;
+  };
+
+  getFPS() {
+20:// This file's emulate() method implements the fetch-decode-execute loop for
+21-// a single CPU instruction. OPCODE_TABLE is the *decode* step: given the
+22:// opcode byte we just fetched, it tells emulate() everything it needs to
+23-// know before running the instruction:
+24-//
+25-//   ins    - which instruction to execute (INS_*). Used as the switch key
+26://            in the execute phase of emulate().
+27-//   mode   - which addressing mode to use to find the operand (ADDR_*).
+28-//   size   - how many bytes the instruction occupies in memory (1-3).
+29-//   cycles - base cycle count, for reference. The emulator doesn't use
+30-//            this: it performs every bus cycle the real CPU performs, so
+31-//            cycle counts (including page-crossing penalties) come out
+32-//            naturally.
+33-//
+34-// OPCODE_TABLE is defined as a plain object literal below, keyed by the
+35-// raw opcode byte (0-255). Unassigned bytes (KIL/JAM opcodes, which hang a
+36-// real 6502) are simply absent. At load time the table is flattened into
+37-// typed arrays (OP_INS etc.) for speed; absent opcodes throw when executed.
+38-//
+39-// The INS_* and ADDR_* numeric values here must match the `case N:` labels
+40:// in the execute switch in emulate(). If you ever renumber these, update
+41-// the switch in lockstep.
+42-
+43-// ----------------------------------------------------------------------------
+44-// Addressing modes
+45-// ----------------------------------------------------------------------------
+46-//
+47-// The 6502 has 13 addressing modes — different ways of specifying where an
+48-// instruction's operand lives. Some modes take a literal value, some read
+49-// from a fixed memory address, some compute an address from a base plus an
+50-// index register (X or Y), and some dereference a pointer stored in memory.
+51-//
+52-// The numeric values here are used as `case` labels in the addressing-mode
+53:// switch at the top of emulate(), which computes the final effective
+54-// address (or loads the literal value) for each instruction before the
+55-// instruction itself runs. The code in that switch is the authoritative
+56-// source for what each mode actually does on the bus, including the
+57-// sometimes-tricky "dummy reads" the real 6502 performs on indexed modes.
+58-//
+59-// Notation below: $XX means a 1-byte value (0-$FF), $XXXX means a 2-byte
+60-// value (0-$FFFF). "Zero page" is the first 256 bytes of memory ($0000-
+61-// $00FF), which the 6502 can address with a single byte — giving faster
+62-// and smaller code than full 16-bit addresses.
+63-//
+64-// See https://www.nesdev.org/wiki/CPU_addressing_modes
+65-
+66-const ADDR_ZP = 0; //          Zero page         — operand at $00XX
+67-const ADDR_REL = 1; //         Relative          — PC + signed 8-bit offset (branches)
+68-const ADDR_IMP = 2; //         Implied           — no operand (e.g. CLC, RTS, TAX)
+69-const ADDR_ABS = 3; //         Absolute          — operand at $XXXX (any address)
+70-const ADDR_ACC = 4; //         Accumulator       — operand is the A register itself
+71-const ADDR_IMM = 5; //         Immediate         — operand is a literal byte (LDA #$42)
+72-const ADDR_ZPX = 6; //         Zero page,X       — operand at ($XX + X) & $FF
+73-const ADDR_ZPY = 7; //         Zero page,Y       — operand at ($XX + Y) & $FF
+74-const ADDR_ABSX = 8; //        Absolute,X        — operand at $XXXX + X
+75-const ADDR_ABSY = 9; //        Absolute,Y        — operand at $XXXX + Y
+76-const ADDR_PREIDXIND = 10; //  (Indirect,X)      — pointer at ($XX + X) in zero page
+77-const ADDR_POSTIDXIND = 11; // (Indirect),Y      — pointer at $XX in zero page, then + Y
+78-const ADDR_INDABS = 12; //     Indirect absolute — pointer at $XXXX (JMP indirect only)
+79-
+80-// ----------------------------------------------------------------------------
+81-// Instructions
+82-// ----------------------------------------------------------------------------
+83-//
+84-// The 6502 has 56 official instructions, each conventionally referred to
+85-// by a 3-letter mnemonic (LDA, STA, JMP, etc.). Most instructions support
+86-// several addressing modes, so one mnemonic usually maps to several opcode
+87-// bytes — which is why OPCODE_TABLE below has multiple entries per
+88-// mnemonic (e.g. LDA has eight, one for each addressing mode it supports).
+89-//
+90-// Each INS_* here is an internal identifier used as the `case` label in
+91:// the execute switch in emulate(). The ordering and numeric values are
+92-// arbitrary but must stay in sync with that switch.
+93-//
+94-// NOTE: the NES's 2A03/2A07 CPU omits the 6502's BCD (binary-coded decimal)
+95-// mode. The CLD / SED instructions still exist and toggle the D flag, but
+96-// the D flag has no effect on ADC/SBC. That's why the CLD/SED handlers in
+97:// emulate() look like no-ops aside from flipping the flag.
+98-//
+99-// See https://www.nesdev.org/wiki/CPU for a per-instruction reference.
+
+cd /tmp/w/h && grep -n "^ write\|^ load\|^ read\| write = \| load = " node_modules/jsnes/src/cpu.js | head
+
+932:  read(addr) {
+1039:  write(addr, value) {
+1182:  load(addr) {
+
+cd /tmp/w/h && python3 - <<'E' s=open('t2.mjs').read() s=s.replace("""const orig=nes.cpu.emulate.bind(nes.cpu); nes.cpu.emulate=function(){ if(nes.cpu.REG_PC+1===addr) fh++; return orig(); };""","""const ow=nes.cpu.write.bind(nes.cpu); nes.cpu.write=function(a,v){ if(a===0x799E&&v===0) fh++; return ow(a,v); };""") open('t2.mjs','w').write(s) E node t2.mjs ../out/smb3-coop.nes a; cp /tmp/w/a_*.png /home/user/sandbox/shots/
+
+Coop_On 0 P2Alive 0
+framehook per 120 frames 0
+
+Reada_l0.png
+Reada_map.png
+cd /tmp/w/h && python3 - <<'E' s=open('t2.mjs').read() s=s.replace("run(env,200);\ntap(env,1,B.SEL,4,10);","run(env,200);\ntap(env,1,B.START,4,60);\ntap(env,1,B.SEL,4,10);\npng(env.fb,`/tmp/w/${tag}_t.png`);") open('t2.mjs','w').write(s) E node t2.mjs ../out/smb3-coop.nes a; cp /tmp/w/a_*.png /home/user/sandbox/shots/
+
+Coop_On 0 P2Alive 0
+framehook per 120 frames 0
+
+Reada_map.png
+cd /tmp/w/h && python3 - <<'E' s=open('t2.mjs').read() s=s.replace("tap(env,1,B.A,4,200); // enter level","tap(env,1,B.A,4,60);run(env,100);tap(env,1,B.RIGHT,4,40);png(env.fb,`/tmp/w/${tag}_map2.png`);tap(env,1,B.A,4,250);") open('t2.mjs','w').write(s) E node t2.mjs ../out/smb3-coop.nes a; cp /tmp/w/a_*.png /home/user/sandbox/shots/
+
+Coop_On 0 P2Alive 0
+framehook per 120 frames 0
+
+Reada_l0.png
+Reada_map2.png
+cd /tmp/w/h && sed -i 's/tap(env,1,B.RIGHT,4,40)/tap(env,1,B.UP,4,40)/' t2.mjs && node t2.mjs ../out/smb3-coop.nes a; cp /tmp/w/a_*.png /home/user/sandbox/shots/
+
+Coop_On 0 P2Alive 0
+framehook per 120 frames 0
+
+Reada_l0.png
+Reada_map2.png
+cd /tmp/w/h && sed -i 's/tap(env,1,B.UP,4,40)/tap(env,1,B.RIGHT,4,40);tap(env,1,B.UP,4,40)/' t2.mjs && node t2.mjs ../out/smb3-coop.nes a; cp /tmp/w/a_*.png /home/user/sandbox/shots/
+
+Coop_On 1 P2Alive 1
+framehook per 120 frames 60
+
+Reada_l1.png
+cd /tmp/w/h && cat > enter.mjs <<'E' import {make,B,tap,run,png} from './lib.mjs'; import fs from 'fs'; export function enter(rom, opts={}){ const env=make(rom); const nes=env.nes; env.fh=0; const ow=nes.cpu.write.bind(nes.cpu); nes.cpu.write=function(a,v){ if(a===0x799E&&v===0) env.fh++; return ow(a,v); }; run(env,200); tap(env,1,B.START,4,60); tap(env,1,B.SEL,4,10); tap(env,1,B.START,4,150); tap(env,1,B.A,4,60);run(env,100); tap(env,1,B.RIGHT,4,40);tap(env,1,B.UP,4,40); tap(env,1,B.A,4,200); return env; } export const m=(env,a)=>env.nes.cpu.mem[a]; E cat > t3.mjs <<'E' import {enter,m} from './enter.mjs'; import {B,run,png} from './lib.mjs'; const env=enter(process.argv[2]); const nes=env.nes; console.log('on',m(env,0x7997),'p2',m(env,0x7999)); nes.buttonDown(1,B.RIGHT);nes.buttonDown(2,B.RIGHT);nes.buttonDown(1,B.B);nes.buttonDown(2,B.B); let out=[]; for(let c=0;c<30;c++){env.fh=0;run(env,10);out.push(env.fh); if(c%5==0){png(env.fb,`/tmp/w/${process.argv[3]}_r${c}.png`);} if(c%5==0)console.log(c,'P1 x',m(env,0x90),m(env,0x75),'y',m(env,0xa2),'frame',m(env,0xee),'walk',m(env,0xec),'| saved(P2) x',m(env,0x79B0+2), 'sup',m(env,0xed));} console.log(out.join(' ')); E node t3.mjs ../out/smb3-coop.nes a
+
+on 1 p2 1
+0 P1 x 24 0 y 128 frame 62 walk 0 | saved(P2) x 24 sup 0
+5 P1 x 47 0 y 128 frame 62 walk 2 | saved(P2) x 47 sup 0
+10 P1 x 102 0 y 128 frame 62 walk 0 | saved(P2) x 102 sup 0
+15 P1 x 149 0 y 128 frame 75 walk 3 | saved(P2) x 147 sup 0
+20 P1 x 149 0 y 85 frame 75 walk 3 | saved(P2) x 147 sup 0
+25 P1 x 149 0 y 132 frame 75 walk 3 | saved(P2) x 147 sup 0
+5 5 5 5 5 5 5 5 5 5 5 5 5 5 6 10 10 10 10 10 10 10 10 10 10 10 10 10 10 10
+
+cd /tmp/w/h && python3 - <<'E' import json;s=json.load(open('/tmp/w/out/syms.json'));print(hex(s['Vert_Scroll_Off']),hex(s['Player_X'])) E sed -i 's/if(a===0x799E&&v===0) env.fh++;/if(a===VSO) env.fh++;/; s/^export function enter/const VSO=+process.env.VSO||0x7A;\nexport function enter/' enter.mjs; grep -n VSO enter.mjs
+
+0x7cf2 0x90
+3:const VSO=+process.env.VSO||0x7A;
+8:  nes.cpu.write=function(a,v){ if(a===VSO) env.fh++; return ow(a,v); };
+
+cd /tmp/w/h && sed -i 's/||0x7A;/||0x7cf2;/' enter.mjs && node t3.mjs ../out/smb3-coop.nes a | tail -1; node t3.mjs ../../smb3.nes b | tail -1
+
+10 10 10 10 10 10 10 10 10 10 10 10 10 10 7 0 0 0 0 0 0 0 0 0 0 0 3 9 0 0
+
+node:fs:573
+  return binding.open(
+                 ^
+
+Error: ENOENT: no such file or directory, open '../../smb3.nes'
+    at Object.openSync (node:fs:573:18)
+    at Object.readFileSync (node:fs:452:35)
+    at make (file:///tmp/w/h/lib.mjs:8:16)
+    at enter (file:///tmp/w/h/enter.mjs:5:13)
+    at file:///tmp/w/h/t3.mjs:3:11
+    at ModuleJob.run (node:internal/modules/esm/module_job:325:25)
+    at async ModuleLoader.import (node:internal/modules/esm/loader:606:24)
+    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:117:5) {
+  errno: -2,
+  code: 'ENOENT',
+  syscall: 'open',
+  path: '../../smb3.nes'
+}
+
+Node.js v20.20.2
+
+cd /tmp/w/h && sed -n 925,945p node_modules/jsnes/src/cpu.js; grep -n "emulate(" -B2 -A30 node_modules/jsnes/src/cpu.js | grep -n "fetch\|REG_PC\|run" | head -20
+
+  // nextEvent is the first cycle that can't be done this way. It's worked
+  // out at the end of every slow cycle (_updateNextEvent()), and anything
+  // that changes the state it depends on outside of a slow cycle sets it
+  // to 0, so that the next cycle is a slow one and it gets worked out
+  // again. Setting it to 0 is always safe.
+
+  // One CPU read cycle.
+  read(addr) {
+    const c = this.cycles + 1;
+    if (c < this.nextEvent) {
+      if (addr >= this.directReadStart) {
+        // PRG ROM (see _updatePrgReadPath()).
+        this.cycles = c;
+        return (this.dataBus = this.mem[addr]);
+      }
+      if (addr < 0x2000) {
+        // Internal RAM, mirrored every 2KB.
+        this.cycles = c;
+        return (this.dataBus = this.mem[addr & 0x7ff]);
+      }
+    }
+3:20:// This file's emulate() method implements the fetch-decode-execute loop for
+5:22:// opcode byte we just fetched, it tells emulate() everything it needs to
+6:23-// know before running the instruction:
+38:55-// instruction itself runs. The code in that switch is the authoritative
+110:642:// OP_STEP[op] - which case of the addressing switch in emulate() to run:
+171:728-// The PPU runs at exactly 3x the CPU clock, so 3 PPU "dots" elapse during
+182:1114-    // an instruction lets that one instruction run before the IRQ (the I flag
+190:1122-    this.prevRunIrq = this.runIrq;
+191:1123-    this.runIrq = this.irqFlags !== 0 && this.F_INTERRUPT === 0;
+205:1137-      this.runIrq ||
+214:1579-    // Idle loops are only skipped when running a whole frame (so that
+228:1593-      const opcode = this._fetch();
+
+cd /tmp/w/h && python3 - <<'E' import json;s=json.load(open('/tmp/w/out/syms.json')) for k in ['Coop_FrameHook','CFH_Post','Coop_Swap','Coop_HitWrap','Coop_HitCore','Coop29_Main','Coop_B29','Player_Update','Player_DoGameplay','Object_HitTest','Object_HitTestRespond','CHW_Ret']: print(k,hex(s.get(k,0))) E grep -n "_fetch" node_modules/jsnes/src/cpu.js | head -3
+
+Coop_FrameHook 0x9fb6
+CFH_Post 0x9ff3
+Coop_Swap 0xe240
+Coop_HitWrap 0xe913
+Coop_HitCore 0xd83f
+Coop29_Main 0xc638
+Coop_B29 0xe273
+Player_Update 0xa3ca
+Player_DoGameplay 0xa141
+Object_HitTest 0xd836
+Object_HitTestRespond 0xd83b
+CHW_Ret 0xe94d
+1165:  _fetch() {
+1593:      const opcode = this._fetch();
+1618:          addr = this._fetch();
+
+cd /tmp/w/dis/PRG && sed -n 4690,4830p prg000.asm | head -10; grep -n "^Object_HitTest" prg000.asm
+
+	LDA <Temp_Var3	 ; Objects_FlipBits
+	BPL PRG000_D62D	 ; If Objects_FlipBits bit 7 is NOT set, jump to PRG000_D62D
+
+	; Otherwise...
+	INX
+	INX		 ; X += 2
+
+PRG000_D62D:
+	JSR Object_Draw16x16Sprite	 ; Draw sprite
+
+5217:Object_HitTest:
+5222:Object_HitTestRespond:
+
+cd /tmp/w/dis/PRG && sed -n 5195,5440p prg000.asm
+
+
+PRG000_D834:
+	.byte -8, 8
+	
+
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+; Object_HitTest
+; Object_HitTestRespond
+;
+; Tests if Player has collided with another object
+; If using "Object_HitTestRespond", then if the Player has touched
+; the object, it will call appropriate ObjectGroup_CollideJumpTable
+; routine after a successful intersection.
+;
+; In any case, carry is set if there was a collision, or clear
+; if the Player did not collide with the object!
+;
+; X is object's slot
+; Y is group relative object index
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+; $D836
+Object_HitTest:
+	LDA #$01	 ; Test only, do NOT perform "collide" routine
+	JMP PRG000_D83D	 ; Jump to PRG000_D83D
+
+; $D83B
+Object_HitTestRespond:
+	LDA #$00	; Test and do "collide" routine
+
+PRG000_D83D:
+	STA <Temp_Var16	 ; Temp_Var16 = 0 or 1, depending on entry point
+
+	; Clear the Player hit status bits
+	LDA Objects_PlayerHitStat,X
+	AND #%11111100
+	STA Objects_PlayerHitStat,X
+
+	CLC	; Carry flag will be used as a result
+
+	LDA <Player_IsDying	; If Player is dying...
+	ORA Player_OffScreen	; ... off-screen ...
+	ORA Player_Behind_En	; ... or behind the scenes ...
+	BNE PRG000_D82B	 	; ... jump to PRG000_D82B (RTS)
+
+	JSR Object_CalcBoundBox	; Calculate object's bounding box
+
+	LDA <Player_Suit
+	BEQ PRG000_D862	 ; If Player is small, jump to PRG000_D862
+
+	LDA #$00	 ; A = 0 when small or ducking
+
+	LDY Player_IsDucking	 
+	BNE PRG000_D862	 ; If Player is ducking, jump to PRG000_D862
+
+	LDA #$01	 ; A = 1 otherwise
+
+PRG000_D862:
+	ASL A
+	ASL A		 ; Multiply by 4
+	TAY		 ; Y = 0 (small/ducking) or 4 (otherwise)
+
+	; Calculate upper left of bounding box and lower right offsets of Player
+	LDA <Player_SpriteX
+	ADD Player_BoundBox,Y
+	STA <Temp_Var3	
+
+	LDA <Player_SpriteY
+	ADD Player_BoundBox+2,Y
+	STA <Temp_Var7	
+
+	LDA Player_BoundBox+1,Y
+	STA <Temp_Var4	
+
+	LDA Player_BoundBox+3,Y
+	STA <Temp_Var8	
+
+	JSR ObjectObject_Intersect	; Returns carry SET if object and Player intersected
+	BCC PRG000_D82B	 	; If carry clear, object and Player did not intersect, jump to PRG000_D82B (RTS)
+
+	; Intersection occurred by 8-bit values that represent "screen relative" positions,
+	; but this is not a complete check as Player or object may be at different "High/Low"
+	; positions (full 16-bit coordinate check)
+
+	STA <Temp_Var1		 ; Store Player's bounding box top offset -> Temp_Var1
+
+	LDA Level_7Vertical
+	BNE PRG000_D8B1	 ; If level is vertical, jump to PRG000_D8B1
+
+	; Calculate full 16-bit X difference of object -> Temp_Var14/15
+	LDA <Player_X
+	SUB <Objects_X,X
+	STA <Temp_Var15	
+
+	LDA <Player_XHi
+	SBC <Objects_XHi,X
+
+	STA <Temp_Var14	
+
+	BPL PRG000_D8A9	 ; If overall result is positive, jump to PRG000_D8A9
+
+	; Otherwise, 16-bit negate Temp_Var14/15
+	LDA <Temp_Var15
+	JSR Negate	
+	STA <Temp_Var15	
+
+	LDA <Temp_Var14
+	EOR #$ff	
+	ADC #$00	
+	STA <Temp_Var14	
+
+PRG000_D8A9:
+	LDA <Temp_Var14
+	BNE PRG000_D920	 ; If Temp_Var14 is not zero, there's a difference in the "High" component of the Player/Object, so no intersect!  Jump to PRG000_D920
+
+	LDA <Temp_Var15
+	BMI PRG000_D920	 ; If Temp_Var15 is negative, no intersect, jump to PRG000_D920
+
+PRG000_D8B1:
+
+	; The above check is not needed on a vertical level...
+	; no chance of being on horizontally different screens!
+
+	; Calculate full 16-bit Y difference of object -> Temp_Var14/15
+	LDA <Player_Y
+	SUB <Objects_Y,X
+	STA <Temp_Var15	
+
+	LDA <Player_YHi	
+	SBC <Objects_YHi,X
+	STA <Temp_Var14	
+
+	BPL PRG000_D8CF	 ; If overall result is positive, jump to PRG000_D8CF
+
+	; Otherwise, 16-bit negate Temp_Var14/15
+	LDA <Temp_Var15
+	JSR Negate
+	STA <Temp_Var15
+
+	LDA <Temp_Var14
+	EOR #$ff	
+	ADC #$00	
+	STA <Temp_Var14	
+
+PRG000_D8CF:
+	LDA <Temp_Var14
+	BNE PRG000_D920	 ; If Temp_Var14 is not zero, there's a difference in the "High" component of the Player/Object, so no intersect!  Jump to PRG000_D920
+
+	LDA <Temp_Var15
+	BMI PRG000_D920	 ; If Temp_Var15 is negative, no intersect, jump to PRG000_D920
+
+	; Temp_Var12 holds specific info:
+	;	Bit 0 - Set if Player's bbox bottom is HIGHER than object's bbox bottom
+	;	Bit 1 - Set if Player's bbox left edge is to the LEFT of object's bbox left edge
+
+	LDA <Temp_Var12
+	LSR A		
+	BCC PRG000_D8EB	 ; If Player's bbox bottom is NOT higher than object's, jump to PRG000_D8EB
+
+	LDA <Temp_Var1	 ; Get Player's bounding box top offset
+	SUB <Temp_Var11	 ; Get vertical difference between Player and Object's bounding box bottoms
+	CMP #$08	 
+	BLS PRG000_D8EB	 ; If the result < 8, jump to PRG000_D8EB
+
+	; Otherwise, flip the remaining bit of Temp_Var12
+	LDA <Temp_Var12	
+	EOR #$01	
+	STA <Temp_Var12	
+
+PRG000_D8EB:
+
+	; Set into status bits for this objcet
+	LDA <Temp_Var12	
+	ORA Objects_PlayerHitStat,X
+	STA Objects_PlayerHitStat,X
+
+	LDA Player_StarInv
+	BEQ PRG000_D922	 ; If Player is NOT invincible, jump to PRG000_D922
+
+	; Player is invincible...
+
+	LDY Level_ObjectID,X	 ; Get object's ID -> Y
+	LDA Object_AttrFlags,Y	 ; Get this object's attribute flags
+	AND #OAT_HITNOTKILL	 
+	BNE PRG000_D922	 	 ; If OAT_HITNOTKILL is set, jump to PRG000_D922
+
+	; For all objects where bit 7 is not set in their attributes...
+
+	LDA #OBJSTATE_KILLED
+	STA Objects_State,X	 ; Set object state to Killed
+
+	LDA #-$38	
+	STA <Objects_YVel,X	 ; Set Y Velocity to -$38
+
+	; "Kick" sound
+	LDA Sound_QPlayer
+	ORA #SND_PLAYERKICK
+	STA Sound_QPlayer
+
+	; 100 points pop up
+	LDA #$05
+	JSR Score_PopUp
+
+	JSR Level_ObjCalcXDiffs	 ; 'Y' is set to 0 if Player is to the right of object, 1 if to the left
+
+	LDA PRG000_D834,Y
+	STA <Objects_XVel,X	 ; Set X velocity
+
+PRG000_D920:
+	CLC		 ; Clear carry
+	RTS		 ; Return
+
+
+PRG000_D922:
+
+	; For all objects where bit 7 is set in their attributes...
+
+	LDA <Temp_Var16	 ; Returns 0 or 1, depending on original entry point
+	BNE PRG000_D929	 ; If it was 1 (do not respond to hit), jump to PRG000_D929
+
+	; Do hit routine
+	JSR Object_DoCollision ; Otherwise...
+
+PRG000_D929:
+	SEC		 ; Set carry
+	RTS		 ; Return
+
+
+; FIXME: Anybody want to claim this?
+; $D92B
+	.byte $F0, $00, $10, $20
+
+
+	; Calculates the upper-left and returns the lower-right offsets
+	; of this object's bounding box...
+	; Temp_Var1 - upper left of bounding box
+	; Temp_Var2 - offset to right bounding box
+	; Temp_Var5 - bottom of bounding box
+	; Temp_Var6 - offset to top bounding box
+; $D92F
+Object_CalcBoundBox:
+	; X is object's slot
+	; Y is group relative object index
+
+	LDY Level_ObjectID,X	 ; Get this object's ID -> Y
+	LDA Object_AttrFlags,Y	 ; Get this object's attribute flags
+
+cd /tmp/w && python3 - <<'E' d=open('smb3.nes','rb').read() for bank in (29,30,31): base=0x10+bank*0x2000 b=d[base:base+0x2000] i=0 print('bank',bank) while i<len(b): if b[i] in (0xff,0x00): j=i while j<len(b) and b[j]==b[i]: j+=1 if j-i>=24: print(' run',hex(b[i]),hex(i),j-i) i=j else: i+=1 E grep -n "bank 29" -B2 -A8 out/w/PRG/prg029.asm | head -5; sed -n 150,165p out/w/PRG/prg029.asm | head -5
+
+bank 29
+ run 0xff 0x5ea 1558
+ run 0x0 0xe37 26
+ run 0xff 0x180a 1014
+bank 30
+ run 0xff 0x1f10 48
+ run 0xff 0x1f60 30
+ run 0xff 0x1fb6 74
+bank 31
+ run 0xff 0x240 128
+ run 0xff 0x911 111
+	.byte $2A, $94, $2E, $7E, $2E, $7E, $AA, $7E, $C8, $3C, $C4, $34, $C8, $3C, $C4, $34 ; $C5A0 - $C5AF
+	.byte $C8, $3C, $3E, $C4, $34, $C8, $3E, $C4, $34, $C8, $3E, $94, $3E, $7E, $3E, $7E ; $C5B0 - $C5BF
+	.byte $AA, $7E, $C4, $02, $C0, $02, $02, $C4, $02, $02, $02, $02, $02, $02, $00, $A4 ; $C5C0 - $C5CF
+	.byte $06, $A0, $06, $06, $A4, $06, $07, $01, $06, $07, $07, $06, $7E, $06, $8D, $7E ; $C5D0 - $C5DF
+	.byte $7E, $08, $88, $08, $8D, $09, $09, $09, $94, $08
+
+cd /tmp/w/dis/PRG && grep -n "Player_Bounce\b\|Player_BounceDir\|Player_BounceObj" *.asm | head -40; python3 - <<'E' import json;s=json.load(open('/tmp/w/out/syms.json')) for k in ['Player_Bounce','Player_BounceDir','Player_BounceObj','Player_SprOff','Block_NeedsUpdate','Level_BlockChgXLo','Block_ChangeX','Level_ChgTileEvent','Level_BlockChgYHi']: print(k, hex(s.get(k,0))) E
+
+prg001.asm:674:	STA Player_Bounce	 ; Kill Player bounce
+prg001.asm:976:	LDA Player_BounceDir
+prg001.asm:980:	LDA Player_BounceObj
+prg001.asm:993:	LDA Player_Bounce
+prg001.asm:994:	STA Objects_Var1,X	; Store Player_Bounce -> var1
+prg001.asm:1003:	STA Player_Bounce	 ; Clear Player_Bounce
+prg001.asm:1004:	STA Player_BounceObj	 ; Clear Player_BounceObj
+prg001.asm:1260:	LDA Objects_Var1,X	; Player_Bounce
+prg001.asm:1577:	LDA Player_BounceDir
+prg001.asm:1706:	LDA Player_BounceDir
+prg001.asm:2043:	LDA Player_BounceDir
+prg001.asm:2147:	LDA Player_BounceDir
+prg001.asm:2160:	LDA Player_Bounce
+prg001.asm:2161:	STA Objects_Var1,X	; Store Player_Bounce -> var1
+prg001.asm:2166:	STA Player_Bounce	 ; Clear Player_Bounce
+prg001.asm:2427:	LDY Player_BounceDir
+prg002.asm:613:	STA Player_BounceDir
+prg005.asm:4695:	STA Player_BounceDir
+prg005.asm:4848:	LDA Player_Bounce
+prg005.asm:4866:	STA Player_Bounce ; Player_Bounce = 0
+prg005.asm:4876:	LDA Player_BounceDir
+prg008.asm:4996:	STA Player_Bounce	 ; Indicate to Player he should bounce
+prg008.asm:5039:	STY Player_BounceDir	 ; Set Player bounce direction
+prg008.asm:5066:	LDA Player_BounceDir
+prg008.asm:5067:	BEQ PRG008_B78B	 ; If Player_BounceDir = 0 (bounce up), jump to PRG008_B78B
+prg008.asm:5088:	LDA Player_Bounce
+prg008.asm:5469:	STA Player_BounceDir	 ; Player_BounceDir = 1 (bounced sideways)
+prg008.asm:5487:	LDA Player_Bounce 
+prg008.asm:5492:	LDA Player_Bounce 
+prg008.asm:5497:	STA Player_BounceDir 
+prg008.asm:5498:	STA Player_BounceObj 
+Player_Bounce 0x57c
+Player_BounceDir 0x57d
+Player_BounceObj 0x57e
+Player_SprOff 0x58e
+Block_NeedsUpdate 0x0
+Level_BlockChgXLo 0x529
+Block_ChangeX 0x0
+Level_ChgTileEvent 0x564
+Level_BlockChgYHi 0x52a
+
+cd /tmp/w/dis/PRG && sed -n 4930,5130p prg008.asm
+
+	; matches up to the type of hit which will occur on the block!
+Level_ActionTiles_TIHitBit:
+	.byte %0001, %0010, %0100, %1000, %1111
+
+
+	; Logic to handle "bump blocks", e.g. ? blocks, note blocks, etc.
+Level_DoBumpBlocks:
+	TYA		 
+	PHA		 ; Save offset into TileAttrAndQuad_OffsSloped
+
+	LDY #$03	 ; Y = 3 (by default, only consider first 4 tiles of Level_ActionTiles)
+
+	CPX #$04
+	BEQ PRG008_B6E4	 ; If tile index = 4, jump to PRG008_B6E4
+
+	LDA <Player_YVel
+	BPL PRG008_B6EF	 ; If Player is moving downward, jump to PRG008_B6EF
+
+PRG008_B6E4:
+	INY
+	INY
+	INY		 ; Y += 3 (consider next 3 tiles for moving upward)
+
+	LDA Level_TilesetIdx
+	CMP #$08	 
+	BNE PRG008_B6EF	 ; If Level_TilesetIdx <> 8 (desert levels), jump to PRG008_B6EF
+	INY		 ; Otherwise, Y += 1 (and in the desert only, the UNUSED breakable pipeworks tile)
+
+PRG008_B6EF:
+	LDA Level_Tile_GndL,X	 ; Get tile index
+	SUB Level_ActionTiles,Y
+	CMP Level_ActionTiles_Range,Y
+	BCC PRG008_B701	 ; If the tile is in range, jump to PRG008_B701!
+
+PRG008_B6FB:
+	DEY		 ; Y--
+	BPL PRG008_B6EF	 ; While Y >= 0, loop!
+	JMP PRG008_B78B	 ; Otherwise, jump to PRG008_B78B
+
+PRG008_B701:
+	ADD Level_ActionTiles_OffFix,Y	 ; Add an offset fix to this tile
+	STA <Temp_Var6		 ; -> Temp_Var6
+
+	LDA Level_ActionTiles_TIHitBit,X	 ; Get bitfield value appropriate for this tile detect index
+	AND Level_ActionTiles_HitEnable,Y	 ; Mask to check if this block should respond
+	BEQ PRG008_B6FB	 ; If block does not respond to this hit, jump to PRG008_B6FB
+
+	; Block's getting hit...!
+
+	; Splash_DisTimer = $10 (disables water splahes briefly, probably to make sure it doesn't effect the bounce block sprites?)
+	LDA #$10
+	STA Splash_DisTimer
+
+	LDY <Temp_Var6	 	; Y = Tile detected relative index with offset fix
+	LDA LATP_PowerUps,Y	; Get appropriate power-up for this block
+	JSR LATP_HandleSpecialBounceTiles	; Do what this special tile ought to do!
+	TYA		 ; Power up result (if any) is in 'Y'!
+	BNE PRG008_B722	 ; If there's a powerup to spawn, jump to PRG008_B722
+
+	JMP PRG008_B78B	 ; Otherwise, jump to PRG008_B78B
+
+PRG008_B722:
+	BMI PRG008_B74A	 ; If Y = $80, a brick was busted!  Jump to PRG008_B74A
+
+	LDY <Temp_Var6	 ; Y = Tile detected relative index with offset fix
+	ORA LATR_BlockResult,Y	 ; Get block which should result
+	STA Player_Bounce	 ; Indicate to Player he should bounce
+
+	; Play bump sound
+	LDA Sound_QPlayer
+	ORA #SND_PLAYERBUMP
+	STA Sound_QPlayer
+
+	LDA #CHNGTILE_DELETETOBG
+	STA <Temp_Var12	 ; Temp_Var12 = CHNGTILE_DELETETOBG
+
+	CPX #$02
+	BLS PRG008_B74A	 ; If tile detected index < 2, jump to PRG008_B74A
+
+	LDY #$02	 ; Y = 2 (bounce left)
+
+	LDA <Player_X
+	AND #$0f	 ; Tile relative X
+	CMP #$08
+	BLS PRG008_B747	 ; If Player was on the left half of the block, jump to PRG008_B747
+
+	INY		 ; Otherwise Y = 3 (bounce right)
+
+PRG008_B747:
+	JMP PRG008_B75B	 ; Jump to PRG008_B75B
+
+PRG008_B74A:
+	LDY #$00	 ; Y = 0 (bounce down)
+	LDA Level_SlopeEn
+	BEQ PRG008_B756	 ; If not a sloping level, jump to PRG008_B756
+
+	TXA		 
+	BEQ PRG008_B75B	 ; If tile detect index = 0, jump to PRG008_B75B (keeps Y = 0)
+	BNE PRG008_B75A	 ; Otherwise, jump to PRG008_B75A (sets Y = 1)
+
+PRG008_B756:
+	LDA <Player_YVel
+	BPL PRG008_B75B	 ; If Player not moving upward, jump to PRG008_B75B (keeps Y = 0)
+
+PRG008_B75A:
+	INY		 ; Y = 1 (bounce up)
+
+PRG008_B75B:
+
+	STY Player_BounceDir	 ; Set Player bounce direction
+
+	LDY #$06	; Y = 6
+
+	LDA Objects_State,Y
+	BEQ PRG008_B766	 ; If this object is dead/empty, jump to PRG008_B766
+	INY		 ; Y++
+
+PRG008_B766:
+
+	; Align Y lo to tile grid
+	LDA <Temp_Var14
+	AND #$F0
+	STA <Temp_Var14
+	STA Objects_Y,Y	 ; Store into object slot
+
+	LDA <Temp_Var13
+	STA Objects_YHi,Y ; Store Y Hi into object slot
+
+	LDA <Temp_Var15	
+	STA Objects_XHi,Y ; Store X Hi into object slot
+
+	LDA <Temp_Var16
+	STA Objects_X,Y	 ; Store X Lo into object slot
+
+	JSR BlockBump_Init	; Init the block bump effect!
+
+	LDA Player_BounceDir
+	BEQ PRG008_B78B	 ; If Player_BounceDir = 0 (bounce up), jump to PRG008_B78B
+
+	LDA #TILEA_BLOCKBUMP_CLEAR
+	JSR Level_ChangeTile_ByTempVars	 ; Change tile (in grid memory, not immediate display)
+
+PRG008_B78B:
+	PLA		 ; Restore offset into TileAttrAndQuad_OffsSloped
+	TAY		 ; -> 'Y'
+
+	RTS		 ; Return
+
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+; LATP_HandleSpecialBounceTiles
+;
+; Ever wondered where the code was that makes ? blocks emerge 
+; powerups, music note blocks bounce you around, and bricks bust?
+; Well, here it is!
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+LATP_HandleSpecialBounceTiles:
+	STA <Temp_Var1	 ; Backup power-up request -> Temp_Var1 
+	LDA Player_Bounce
+	BNE PRG008_B7B7	 ; If Player is already in a bounce, jump to PRG008_B7B7
+
+	LDY #$06	 ; Y = 6 (object slot index)
+	LDA Objects_State,Y	; Check this object's state
+	ORA Level_BlkBump	; And block bump 1...
+	BEQ PRG008_B7A7	 	; If item is "dead/empty" and block bump 1 isn't in use, jump to PRG008_B7A7
+
+	LDA Objects_State+1,Y ; Check next object's state
+	ORA Level_BlkBump+1  ; And block bump 2...
+	BNE PRG008_B7B7	 	; If item is NOT "dead/empty" or block bump 2 is in use, jump to PRG008_B7B7
+
+PRG008_B7A7:
+	LDY #$05	 ; Y = 5 (object slot index)
+
+	LDA Objects_Timer,Y
+	BEQ PRG008_B7BA	 ; If timer expired, jump to PRG008_B7BA
+
+	LDA <Temp_Var16	 ; Player detect X low
+	AND #$F0	 ; Aligned to tile grid
+	CMP Objects_X,Y	 
+	BNE PRG008_B7BA	 ; If this object's X does not match the aligned detect X, jump to PRG008_B7BA
+
+PRG008_B7B7:
+	LDY #$00	 ; Y = 0 (no space for bounce object found)
+
+ 
+	RTS		 ; Return
+
+
+PRG008_B7BA:
+
+	; Align X Detect low to tile grid
+	LDA <Temp_Var16
+	AND #$F0
+	STA <Temp_Var16
+
+	LDA <Temp_Var1	 ; Get power-up value
+	ASL A		 ; Make into 2-byte index
+	TAY		 ; -> 'Y'
+
+	; Load jump address as per block tile type...
+	LDA LATP_JumpTable,Y
+
+cd /tmp/w/dis/PRG && sed -n 5130,5330p prg008.asm
+
+	LDA LATP_JumpTable,Y
+	STA <Temp_Var1	
+	LDA LATP_JumpTable+1,Y
+	STA <Temp_Var2	
+
+	JMP [Temp_Var1]	 ; Handle special block!
+
+LATP_JumpTable:
+	.word LATP_None		; 0 = None
+	.word LATP_Flower	; 1 = Mushroom/Flower
+	.word LATP_Leaf		; 2 = Mushroom/Leaf
+	.word LATP_Star		; 3 = Star
+	.word LATP_Coin		; 4 = Coin
+	.word LATP_CoinStar	; 5 = Coin/Star
+	.word LATP_Brick	; 6 = Standard brick behavior
+	.word LATP_Vine		; 7 = Vine
+	.word LATP_10Coin	; 8 = 10 coin
+	.word LATP_1up		; 9 = 1-up
+	.word LATP_PSwitch	; A = P-Switch
+	.word LATP_BrickAltClear; B = Brick which clears to alternate tile when smashed
+
+LATP_None:
+	LDY #1		; Y = 1 (spawn .. nothing?) (index into PRG001 Bouncer_PUp)
+	RTS		 ; Return
+
+LATP_Flower:
+	LDA #$00
+	STA PUp_StarManFlash	 ; PUp_StarManFlash = 0 (don't activate star man flash)
+
+	LDY #$05	 ; Y = 5 (spawn a mushroom) (index into PRG001 Bouncer_PUp)
+
+	LDA <Player_Suit
+	BEQ PRG008_B7F9	 ; If Player is small, jump to PRG008_B7F9
+
+	LDY #$02	 ; Y = 2 (spawn a fire flower) (index into PRG001 Bouncer_PUp)
+
+PRG008_B7F9:
+	RTS		 ; Return
+
+
+LATP_Leaf:
+	LDA #$00
+	STA PUp_StarManFlash	 ; PUp_StarManFlash = 0 (don't activate star man flash)
+
+	LDY #$05	 ; Y = 5 (spawn a mushroom) (index into PRG001 Bouncer_PUp)
+
+	LDA <Player_Suit
+	BEQ PRG008_B807	 ; If Player is small, jump to PRG008_B807
+
+	LDY #$03	 ; Y = 3 (spawn a leaf) (index into PRG001 Bouncer_PUp)
+
+PRG008_B807:
+	RTS		 ; Return
+
+LATP_Star:
+	LDA #$80
+	STA PUp_StarManFlash	 ; PUp_StarManFlash = $80 (activate star man flash)
+
+	LDY #$04	 ; Y = 4 (spawn a starman) (index into PRG001 Bouncer_PUp)
+
+	RTS		 ; Return
+
+LATP_Coin:
+	JSR LATP_CoinCommon	 ; Do common "power up" coin routine
+
+	LDY #$01	 ; Y = 1 (spawn a coin) (index into PRG001 Bouncer_PUp, i.e. nothing)
+
+	LDA <Temp_Var16
+	ORA <Temp_Var15	; Regenerate 10 coin block ID
+	CMP B10Coin_ID
+	BNE PRG008_B82F	; If this is a DIFFERENT coin block than the last one we started, jump to PRG008_B82F (RTS)
+
+	LDA B10Coin_Timer
+	BEQ PRG008_B82F	; In any case, if a 10 coin timer is not still on, jump to PRG008_B82F (RTS)
+
+	LDA B10Coin_Count
+	BMI PRG008_B82F	; If you've already got 10 coins (ideally), jump to PRG008_B82F (RTS)
+
+	DEC B10Coin_Count	 ; B10Coin_Count--
+
+	LDA #$17
+	STA <Temp_Var6	 ; Temp_Var6 = $17
+
+PRG008_B82F:
+	RTS		 ; Return
+
+LATP_CoinStar:
+	LDA #$80
+	STA PUp_StarManFlash	 ; Get that Starman flash ready just in case...
+
+	LDY #$04	 	; Y = 4 (spawn a starman) (index into PRG001 Bouncer_PUp)
+
+	LDA Player_StarInv
+	BNE PRG008_B83F	 ; If Player if invincible, jump to PRG008_B83F!
+
+	; Otherwise, sorry, just a coin :(
+	JMP LATP_Coin
+
+PRG008_B83F:
+	RTS		 ; Return
+
+LATP_Brick:
+	JSR LATP_GetCoinAboveBlock	; Get coin above block, if any
+
+	CPX #$04
+	BEQ PRG008_B84E	 ; If on tile check index 4 (tail attack's tile), jump to PRG008_B84E (bust brick!)
+
+	LDA <Player_Suit
+	BNE PRG008_B84E	 ; If Player is not small, jump to PRG008_B84E (bust brick!)
+
+	LDY #$01	 ; Y = 1 (spawn a coin) (index into PRG001 Bouncer_PUp, i.e. nothing)
+
+	RTS		 ; Return
+
+PRG008_B84E:
+	; Crumbling sound
+	LDA Sound_QLevel2
+	ORA #SND_LEVELCRUMBLE
+	STA Sound_QLevel2
+
+	JSR BrickBust_MoveOver	 ; If a brick is busting in slot 1, move it to slot 2
+
+	LDA #$02
+	STA BrickBust_En	 ; Set brick bust enable
+
+	; Y
+	LDA <Temp_Var14
+	AND #$F0
+	CLC
+	SBC Level_VertScroll
+	STA BrickBust_YUpr	 ; Store upper brick segment Y
+
+	ADD #$08
+	STA BrickBust_YLwr	 ; Store lower brick segment Y
+
+ 	; X
+	LDA <Temp_Var16
+	SUB <Horz_Scroll
+	STA BrickBust_X	 ; Store X base coordinate
+
+	LDA #$00	 
+	STA BrickBust_XDist	 ; Reset X fan out distance
+	STA BrickBust_HEn	 ; Reset horizontal enablers
+
+	LDA #-6	 
+	STA BrickBust_YVel	 ; Y velocity = -6
+
+	LDA #$01	
+	STA Score_Earned	 ; 10 points!
+
+	LDY #CHNGTILE_DELETETOBG
+	STY <Temp_Var12		 ; Temp_Var12 = CHNGTILE_DELETETOBG
+
+	LDY #$80	 	; Y = $80
+	RTS		 ; Return
+
+LATP_Vine:
+	LDY #$00	 ; Y = 0 (??)
+
+	; Vine raise sound!
+	LDA Sound_QLevel1
+	ORA #SND_LEVELVINE
+	STA Sound_QLevel1
+
+	LDY #$06	 ; Y = 6 (vine) (index into PRG001 Bouncer_PUp)
+	RTS		 ; Return
+
+LATP_10Coin:
+	LDA <Temp_Var16
+	ORA <Temp_Var15
+	STA B10Coin_ID	 ; X & Y are merged into a sort of unique ID for this block
+
+	LDA #$09
+	STA B10Coin_Count ; Set coin counter to 9
+
+	LDA #200
+	STA B10Coin_Timer ; B10Coin_Timer = 200
+
+	JMP LATP_Coin	; Jump to common coin routine...
+
+LATP_1up:
+	JSR Level_RecordBlockHit	 ; Record having grabbed this 1-up so it does not come back
+
+	LDA #$00
+	STA PUp_StarManFlash	 ; PUp_StarManFlash = 0 (don't activate star man flash)
+
+	LDY #$07	 ; Y = 7 (1-up) (index into PRG001 Bouncer_PUp)
+
+	RTS		 ; Return
+
+LATP_PSwitch:
+	LDY #$05	 ; Y = 5
+
+PRG008_B8BE:
+	LDA SpecialObj_ID,Y
+	BEQ PRG008_B8C9	 ; If this is a free spawn event slot, jump to PRG008_B8C9
+	DEY		 ; Y--
+	BPL PRG008_B8BE	 ; While Y >= 0, loop!
+	JMP PRG008_B8D3	 ; Jump to PRG008_B8D3
+
+PRG008_B8C9:
+
+cd /tmp/w/dis/PRG && sed -n 940,1010p prg001.asm; sed -n 4835,4890p prg005.asm; grep -n "Level_BlkBump" *.asm | head -20
+
+	LDA <Temp_Var2	
+	SUB #$09	
+	BMI PRG001_A49E	 ; If (Temp_Var2 - 9) < 0, jump to PRG001_A49E
+
+	; Reset timer
+	LDA #$00	 
+	STA Objects_Timer,X
+
+	; Set timer 2 to $80
+	LDA #$80	
+	STA Objects_Timer2,X
+
+PRG001_A48F:
+	LDA #-$40
+	STA <Player_YVel ; Bounce Player
+
+	; Bounce Player in direction he's facing
+	LDY #$10
+	LDA <Player_XVel
+	BPL PRG001_A49B	
+
+	LDY #-$10	
+
+PRG001_A49B:
+	STY <Player_XVel
+
+	RTS		 ; Return
+
+PRG001_A49E:
+	JMP Player_GetHurt	 ; Hurt Player and never return
+
+PRG001_A4A1:
+	.byte $4C, $EF, $DB, $08, $20, $10, $20, $05, $20, $0C, $20, $03, $04
+	
+
+ObjInit_BounceDU: 
+	LDA Player_BounceDir
+	STA Objects_Var2,X	 ; Store Player's bounce into var 2
+	BEQ PRG001_A4BF	 ; If bounce direction is down, jump to PRG001_A4BF
+
+	LDA Player_BounceObj
+	BNE PRG001_A4C6	 ; If this is actually an object that bounced, jump to PRG001_A4C6
+
+	LDA #$20	 
+	STA <Player_YVel ; PRG001_A4C6 = $20 (bounce down)
+
+PRG001_A4BF:
+	STX <Player_InAir ; Mark Player as mid-air
+
+	LDA #$00
+	STA Player_Flip	 ; Cancel invincibility somersault
+
+PRG001_A4C6:
+	LDA Player_Bounce
+	STA Objects_Var1,X	; Store Player_Bounce -> var1
+
+	LSR A		 
+	LSR A		 
+	LSR A		 
+	LSR A		 ; Shift right 4
+	STA Objects_Frame,X	 ; Store into Objects_Frame 
+ 
+	LDA #$00
+	STA Player_Bounce	 ; Clear Player_Bounce
+	STA Player_BounceObj	 ; Clear Player_BounceObj
+	STA Objects_FlipBits,X	 ; Force left/right flag to zero
+	STA Objects_SprVVis,X	 ; Clear flags 2
+	STA Objects_SprHVis,X	 ; Clear flags 1
+
+	LDA #10
+	STA Level_BlkBump_Pos-6,X ; Block bump position = 10
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+; Level_SpawnObjsAndBounce
+;
+; This spawns new objects as the screen scrolls, and also
+; incidentally handles spawning the "bounced block" effect object
+; if the Player just bounced off such a block... kind of weird to
+; put those together, but I guess it has to go somewhere...
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+Level_SpawnObjsAndBounce:
+	; Do scene-change-reset, if needed
+	; NOTE!! Does NOT return here if it did!
+	JSR Level_DoChangeReset	
+
+	LDA Player_Bounce
+	BEQ PRG005_B826	 ; If Player is not bouncing, jump to PRG005_B826
+
+	; If we're going to do a Player bounce, a special effect of the block
+	; bouncing is performed as an object.  This uses the reserved object
+	; slots of 6 or 7.  If neither is free, no bounce for the Player!
+
+	LDX #$06	 ; X = 6
+	LDA Objects_State,X
+	BEQ PRG005_B80D	 ; If object slot is "dead/empty", jump to PRG005_B80D
+
+	INX		 ; X = 7
+
+	LDA Objects_State,X
+	BEQ PRG005_B80D	 ; If object slot is "dead/empty", jump to PRG005_B80D
+
+	; Slot 6 & 7 are occupied; no bounce for you!
+	LDA #$00
+	STA Player_Bounce ; Player_Bounce = 0
+
+	JMP PRG005_B826	 ; Jump to PRG005_B80D
+
+PRG005_B80D:
+
+	; Found a free slot (6 or 7)
+
+	LDY #OBJ_BOUNCEDOWNUP	 ; Y = OBJ_BOUNCEDOWNUP (up/down bounce effect block)
+
+	LDA Player_BounceDir
+	AND #$7f
+	CMP #$02
+	BLS PRG005_B81A	 ; If Player is bouncing down/up, jump to PRG005_B81A
+
+	LDY #OBJ_BOUNCELEFTRIGHT ; Y = OBJ_BOUNCELEFTRIGHT (left/right bounce effect block)
+
+PRG005_B81A:
+
+	; Store appropriate object ID
+	TYA
+	STA Level_ObjectID,X
+
+	; Set object state to 1
+	LDA #OBJSTATE_INIT
+prg000.asm:1957:	LDA Level_BlkBump,Y
+prg000.asm:1961:	LDA Level_BlkBump,Y
+prg000.asm:1965:	LDA Level_BlkBump,Y
+prg000.asm:1972:	LDA Level_BlkBump_XHi,Y
+prg000.asm:1975:	LDA Level_BlkBump_XLo,Y
+prg000.asm:1978:	LDA Level_BlkBump_YHi,Y
+prg000.asm:1981:	LDA Level_BlkBump_YLo,Y
+prg000.asm:1986:	STA Level_BlkBump,Y
+prg000.asm:6594:	LDA Level_BlkBump,Y
+prg000.asm:6598:	LDA Level_BlkBump,Y	 
+prg000.asm:6603:	STA Level_BlkBump,Y	 ; Store tile-behind effect
+prg000.asm:6609:	STA Level_BlkBump_XHi,Y
+prg000.asm:6613:	STA Level_BlkBump_XLo,Y
+prg000.asm:6616:	STA Level_BlkBump_YHi,Y
+prg000.asm:6619:	STA Level_BlkBump_YLo,Y
+prg001.asm:1010:	STA Level_BlkBump_Pos-6,X ; Block bump position = 10
+prg001.asm:1033:	LDY Level_BlkBump_Pos-6,X
+prg001.asm:1113:	LDA Level_BlkBump_Pos-6,X
+prg001.asm:1201:	LDY Level_BlkBump_Pos-6,X	; Y = block bump pos
+prg001.asm:1227:	DEC Level_BlkBump_Pos-6,X	; Block bump pos--
+
+cd /tmp/w && python3 - <<'E' import json;s=json.load(open('out/syms.json')) for k,v in sorted(s.items(), key=lambda x:x[1]): if 0x540<=v<=0x590 or v in (0x6a4,0x6a5,0x6b6): print(hex(v),k) E
+
+0x542 Level_VertScrollH
+0x543 Level_VertScroll
+0x544 Player_AboveTop
+0x545 Level_InitAction
+0x545 Player_Slide
+0x546 Player_UphillFlag
+0x54f Player_Flip
+0x550 Level_AirshipH
+0x550 Player_KuriboDir
+0x551 Player_Grow
+0x552 Player_FlashInv
+0x553 Player_StarInv
+0x554 Player_SuitLost
+0x555 Player_StarOff
+0x556 Player_HaltTick
+0x557 Player_Kick
+0x558 Player_PipeFace
+0x559 Player_EndLevel
+0x55a Level_AirshipCtl
+0x55c Counter_Wiggly
+0x55d Counter_7to0
+0x55f LevelPartialInit
+0x560 Level_TilesetIdx
+0x561 Level_ChangeReset
+0x562 Level_UnusedFlag
+0x563 Level_SlopeEn
+0x564 Level_ChgTileEvent
+0x565 Level_NoStopCnt
+0x566 Level_Event
+0x567 Level_PSwitchCnt
+0x569 Player_SlideRate
+0x56b Player_IsClimbing
+0x56c Player_FlipBits_OLD
+0x56d Player_HitCeiling
+0x56e Player_FlyTime
+0x56f Player_IsDucking
+0x570 Player_WhiteBlkCnt
+0x571 Level_PipeMove
+0x572 Level_CoinHeav
+0x573 Player_MoveLR
+0x574 Player_WalkAnimTicks
+0x575 Player_InWater
+0x576 Player_SwimCnt
+0x577 Player_Kuribo
+0x578 Player_QueueSuit
+0x579 Player_mGoomba
+0x57a Player_Statue
+0x57b Player_RunFlag
+0x57c Player_Bounce
+0x57d Player_BounceDir
+0x57e Player_BounceObj
+0x57f Counter_ByPlayerSpd
+0x580 Level_HAutoScroll
+0x581 B10Coin_Count
+0x582 B10Coin_ID
+0x583 Player_OffScreen
+0x584 FloatLevel_PlayerWaterStat
+0x585 Player_LowClearance
+0x586 PUp_StarManFlash
+0x587 Map_Objects_Vis
+0x587 Player_Behind_En
+0x588 Player_Behind
+0x589 Player_Slippery
+0x58a Player_SandSink
+0x58b Player_PartDetEn
+0x58c Player_InPipe
+0x58d Player_MushFall
+0x58e Player_SprOff
+0x58f Object_SprRAM
+0x6a4 Player_IsHolding
+0x6a5 Player_ISHolding_OLD
+0x6b6 Player_Microgoomba
+0x6b6 Player_UphillSpeedIdx
+
+cd /tmp/w/dis/PRG && grep -n "D7F\|D80\|DBF\|DC0\|\$D8[0-9A-F]0 - " prg029.asm | head -20; sed -n 150,160p prg029.asm | cut -c1-60; sed -n 254,262p prg029.asm | cut -c1-100; wc -l prg029.asm
+
+2301:	BEQ PRG029_D7FC	 ; If we're the unflipped one, jump to PRG029_D7FC
+2308:PRG029_D7FC:
+2325:	.byte $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF ; $D80A - $D819
+2387:	.byte $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF ; $DBEA - $DBF9
+2388:	.byte $FF, $FF, $FF, $FF, $FF, $FF  ; $DBFA - $DBFF
+2674:PRG029_DD80:
+2682:	BNE PRG029_DD80	; While more to commit, loop!
+	.byte $2A, $94, $2E, $7E, $2E, $7E, $AA, $7E, $C8, $3C, $C4
+	.byte $C8, $3C, $3E, $C4, $34, $C8, $3E, $C4, $34, $C8, $3E
+	.byte $AA, $7E, $C4, $02, $C0, $02, $02, $C4, $02, $02, $02
+	.byte $06, $A0, $06, $06, $A4, $06, $07, $01, $06, $07, $07
+	.byte $7E, $08, $88, $08, $8D, $09, $09, $09, $94, $08
+
+
+	;; BEGIN HUGE UNUSED SPACE
+
+	.byte $FF, $FF, $FF, $FF, $FF, $FF ; $C5E0 - $C5EF
+	.byte $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF
+	.byte $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF ; $CBD0 - $CBD
+	.byte $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF ; $CBE0 - $CBE
+	.byte $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF ; $CBF0 - $CBF
+
+	;; END HUGE UNUSED SPACE
+
+
+	; This defines a table of offsets that point to the start of
+	; each Player_Frame's six patterns
+3098 prg029.asm
+
+cd /tmp/w/dis/PRG && sed -n 2318,2326p prg029.asm | cut -c1-120; sed -n 2386,2392p prg029.asm | cut -c1-100
+
+
+	BCS PRG029_D7D3	 ; Loop if not the second sprite
+
+	RTS		 ; Return
+
+	;; BEGIN HUGE UNUSED SPACE
+
+	.byte $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF ; $D80A - $D819
+	.byte $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF ; $D81A - $D829
+	.byte $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF ; $DBDA - $DBE
+	.byte $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF, $FF ; $DBEA - $DBF
+	.byte $FF, $FF, $FF, $FF, $FF, $FF  ; $DBFA - $DBFF
+
+	;; END HUGE UNUSED SPACE
+
+
+cd /tmp/w/proj/public/rom-hack && sed -n 330,400p b29.asm
+
+	AND #$07
+	BNE C29_Ret2
+	LDX Graphics_BufCnt
+	CPX #$30
+	BCS C29_Ret2
+	LDA #$3F
+	STA Graphics_Buffer,X
+	LDA #$15
+	STA Graphics_Buffer+1,X
+	LDA #$03
+	STA Graphics_Buffer+2,X
+	LDA #$2A
+	STA Graphics_Buffer+3,X
+	STA Palette_Buffer+$15
+	LDA #$36
+	STA Graphics_Buffer+4,X
+	STA Palette_Buffer+$16
+	LDA #$0F
+	STA Graphics_Buffer+5,X
+	STA Palette_Buffer+$17
+	LDA #$00
+	STA Graphics_Buffer+6,X
+	TXA
+	CLC
+	ADC #$06
+	STA Graphics_BufCnt
+C29_Ret2:
+	RTS
+
+; ---------- mode 3: keep the 2nd player inside the visible screen ----------
+C29_Clamp:
+	LDA Level_7Vertical
+	BNE C29_Ret2
+	LDA <Player_X
+	SEC
+	SBC <Horz_Scroll
+	STA Coop_T0
+	LDA <Player_XHi
+	SBC <Horz_Scroll_Hi
+	BMI C29_CL
+	BNE C29_CR
+	LDA Coop_T0
+	CMP #$E8
+	BCC C29_Ret2
+C29_CR:
+	LDA <Horz_Scroll
+	CLC
+	ADC #$E0
+	STA <Player_X
+	LDA <Horz_Scroll_Hi
+	ADC #$00
+	STA <Player_XHi
+	LDA <Player_XVel
+	BMI C29_Ret2
+	LDA #$00
+	STA <Player_XVel
+	RTS
+C29_CL:
+	LDA <Horz_Scroll
+	CLC
+	ADC #$04
+	STA <Player_X
+	LDA <Horz_Scroll_Hi
+	ADC #$00
+	STA <Player_XHi
+	LDA <Player_XVel
+	BPL C29_Ret2
+	LDA #$00
+	STA <Player_XVel
+	RTS
+Coop29_End:
+
+cd /tmp/w && python3 - <<'E' import json;s=json.load(open('out/syms.json')) for k in s: if k.startswith('Objects_Sprite') or k in('Objects_X','Objects_XHi','Objects_Y','Objects_YHi','Temp_Var16','PAGE_C000','PAGE_A000','PRGROM_Change_C000','PRGROM_Change_Both2'): print(k,hex(s[k])) E cd dis/PRG; grep -n "^Object_CalcBoundBox" -A75 prg000.asm | head -110; grep -n "^PRGROM_Change_C000" -A12 prg031.asm
+
+PAGE_A000 0x720
+Objects_X 0x91
+Objects_SpriteX 0xac
+Objects_Y 0xa3
+Objects_SpriteY 0xb5
+Objects_XHi 0x76
+PAGE_C000 0x71f
+Temp_Var16 0xf
+Objects_YHi 0x88
+PRGROM_Change_Both2 0xffbf
+PRGROM_Change_C000 0xffd1
+5435:Object_CalcBoundBox:
+5436-	; X is object's slot
+5437-	; Y is group relative object index
+5438-
+5439-	LDY Level_ObjectID,X	 ; Get this object's ID -> Y
+5440-	LDA Object_AttrFlags,Y	 ; Get this object's attribute flags
+5441-	AND #OAT_BOUNDBOXMASK	; Mask off the bounding box
+5442-	ASL A		 
+5443-	ASL A		 ; Shift left 2
+5444-	TAY		 ; -> Y (selected bounding box for this object)
+5445-
+5446-	; Calculate upper left of bounding box and lower right offsets
+5447-	LDA <Objects_SpriteX,X
+5448-	ADD Object_BoundBox,Y	
+5449-	STA <Temp_Var1		 ; Temp_Var1 object's sprite X with offset
+5450-
+5451-	LDA <Objects_SpriteY,X
+5452-	ADD Object_BoundBox+2,Y	
+5453-	STA <Temp_Var5		 ; Temp_Var5 object's sprite Y with offset
+5454-
+5455-	LDA Object_BoundBox+1,Y
+5456-	STA <Temp_Var2		 ; Temp_Var2 has the right offset
+5457-
+5458-	LDA Object_BoundBox+3,Y	
+5459-	STA <Temp_Var6		 ; Temp_Var6 has the bottom offset
+5460-
+5461-	RTS		 ; Return
+5462-
+5463-
+5464-	; Calculates the upper-left and returns the lower-right offsets
+5465-	; of this object's bounding box...
+5466-	; Temp_Var3 - upper left of bounding box
+5467-	; Temp_Var4 - offset to right bounding box
+5468-	; Temp_Var7 - bottom of bounding box
+5469-	; Temp_Var8 - offset to top bounding box
+5470-; $D955
+5471:Object_CalcBoundBox2:	; Same as Object_CalcBoundBox in spirit, just different outputs, used for object-to-object collision
+5472-	; X is object's slot
+5473-	; Y is group relative object index
+5474-
+5475-	LDY Level_ObjectID,X	 ; Get this object's ID -> Y
+5476-	LDA Object_AttrFlags,Y	 ; Get this object's attribute flags
+5477-	AND #OAT_BOUNDBOXMASK	 ; Mask off the bounding box
+5478-	ASL A		 
+5479-	ASL A		 ; Shift left 2
+5480-	TAY		 ; -> Y (selected bounding box for this object)
+5481-
+5482-	; Calculate upper left of bounding box and lower right offsets
+5483-	LDA <Objects_SpriteX,X
+5484-	ADD Object_BoundBox,Y	
+5485-	STA <Temp_Var3		 ; Temp_Var3 object's sprite X with offset
+5486-
+5487-	LDA <Objects_SpriteY,X
+5488-	ADD Object_BoundBox+2,Y	
+5489-	STA <Temp_Var7		 ; Temp_Var7 object's sprite Y with offset
+5490-
+5491-	LDA Object_BoundBox+1,Y
+5492-	STA <Temp_Var4		 ; Temp_Var4 has the right offset
+5493-
+5494-	LDA Object_BoundBox+3,Y	
+5495-	STA <Temp_Var8		 ; Temp_Var8 has the bottom offset
+5496-
+5497-	RTS		 ; Return
+5498-
+5499-
+5500-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+5501-; ObjectObject_Intersect
+5502-;
+5503-; Determines if the Player/Object and the OTHER Object indexed
+5504-; by 'X' have intersected according to the bounding box data
+5505-;
+5506-; X = index of on-screen object
+5507-;
+5508-; Returns carry SET if Player/Object and Object intersected
+5509-; Temp_Var12 holds specific info:
+5510-;	Bit 0 - Set if Player/Object's bbox bottom is HIGHER than 
+5511-;	        object's bbox bottom
+5512-;	Bit 1 - Set if Player/Object's bbox left edge is to the LEFT of
+5513-;	        object's bbox left edge
+5514-;
+5515-; Note that this is performed by the "sprite" (or screen-relative)
+5516-; positions of the Player/Object and the OTHER Object, and may not 
+5517-; be accurate (because it's not a full 16-bit coordinate check) and 
+5518-; more logic is needed after this to determine completely if there 
+5519-; should be an actual collision.  See use of ObjectObject_Intersect 
+5520-; to get an idea what else needs to be done...
+5521-;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+5522-; $D97B
+5523-ObjectObject_Intersect:
+5524-	LDY #$00	 ; Y = 0
+5525-	STY <Temp_Var12	 ; Temp_Var12 = 0 (Player's bbox is to the RIGHT of the object's left edge, until determined otherwise)
+5526-
+5527-
+5528-	; Right now we're considering the left edges of the Player and Object
+5529-	; we're detecting against
+5530-
+5531-	LDA <Temp_Var3		 ; Left of Player's bounding box
+5532-	SUB <Temp_Var1		 ; Left of object's bound box
+5533-	STA <Temp_Var11		 ; Difference between the two -> Temp_Var11
+5534-
+5535-	ASL A			 ; Sets carry if it was a negative result
+5536- 
+5537-	LDA <Temp_Var2		 ; Get the object's right edge bounding box offset
+5538-
+5539-	BCC PRG000_D997	 	 ; If the calculated difference was NOT negative (Player's bbox left edge is to the RIGHT of object's bbox left edge), jump to PRG000_D997
+5540-
+5541-	; Player's box left edge is to the LEFT of the object's left edge
+5542-
+5543-	; Negate Temp_Var11 (the difference), making it positive
+5544-	LDA <Temp_Var11
+3501:PRGROM_Change_C000:	; $FFD1
+3502-	LDA #MMC3_8K_TO_PRG_C000	; Changing PRG ROM at C000
+3503-	STA PAGE_CMD			; FIXME: Store @ PAGE_CMD
+3504-	STA MMC3_COMMAND 		; Set MMC3 command
+3505-	LDA PAGE_C000	 		; Page @ PAGE_C000
+3506-	STA MMC3_PAGE			; Set MMC3 page
+3507-	RTS				; Return
+3508-
+3509-
+3510-	.byte $FF, $FF, $FF
+3511-
+3512-	; A marker of some kind? :)
+3513-	.byte "SUPER MARIO 3"
+
+cd /tmp/w/dis/PRG && grep -n "Counter_ByPlayerSpd\|Player_WalkFrame" *.asm | head -20; grep -n "Level_PipeMove\|Counter_Wiggly" prg008.asm | head
+
+prg008.asm:37:Player_WalkFramesByPUp:
+prg008.asm:2849:	STA Counter_ByPlayerSpd	 ; Counter_ByPlayerSpd = 0
+prg008.asm:2870:	STA <Player_WalkFrame	 ; Choose a "walk" (swim) relative frame based on game counter
+prg008.asm:2873:	LDY <Player_WalkFrame
+prg008.asm:2881:	INY	; Otherwise, use Player_WalkFrame + 4
+prg008.asm:2892:	LDA Counter_ByPlayerSpd
+prg008.asm:2894:	BLT PRG008_ADCB	 ; If Counter_ByPlayerSpd < 6, jump to PRG008_ADCB
+prg008.asm:2947:	INC <Player_WalkFrame	 ; Next Player frame
+prg008.asm:2948:	INC Counter_ByPlayerSpd	 ; Increment Player-speed-based counter
+prg008.asm:2950:	; Cap Player_WalkFrame at 0-3 (why not just AND it?)
+prg008.asm:2951:	LDA <Player_WalkFrame
+prg008.asm:2956:	STA <Player_WalkFrame
+prg008.asm:2970:	STA <Player_WalkFrame	 ; Otherwise, force Player_WalkFrame to 2 (standing still)
+prg008.asm:3031:	ORA <Player_WalkFrame	 ; Take the walk frame and push the current power-up to bit 2
+prg008.asm:3033:	LDA Player_WalkFramesByPUp,Y	 ; Get appropriate sprite frame
+prg008.asm:3141:	LDY <Player_WalkFrame	; Y = Player_WalkFrame (0 - 3)
+prg008.asm:3185:	LDY <Player_WalkFrame	 ; Y = PRG008_AF2F
+prg029.asm:1572:	LDA Player_WalkFramesByPUp,Y	; Get appropriate frame
+340:	LDA Counter_Wiggly
+343:	STA Counter_Wiggly
+349:	ORA Level_PipeMove	; ... moving through a pipe ...
+595:	LDA #$83	 ; A = $83 (sets Level_PipeMove)
+600:	LDA #$82	 ; A = $82 (sets Level_PipeMove)
+605:	LDA #$80	 ; A = $80 (sets Level_PipeMove)
+610:	LDA #$81	 ; A = $81 (sets Level_PipeMove)
+648:	STA Level_PipeMove
+742:	; and some other routines... (if Level_PipeMove = 0,
+745:	LDA Level_PipeMove
+
+cd /tmp/w/proj/public/rom-hack && sed -n 236,330p b29.asm
+
+	BEQ C29_RRet
+	LDA #$00
+	STA Coop_SwapPend
+	LDA Coop_P2Alive
+	BEQ C29_RRet
+	; the main player "died" while the 2nd one lives: swap roles
+	LDA #$00
+	STA <Player_IsDying
+	STA Event_Countdown
+	LDX #$28
+	LDY #$06
+	LDA #$F8
+C29_Hm:
+	STA Sprite_RAM,X
+	INX
+	INX
+	INX
+	INX
+	DEY
+	BNE C29_Hm
+	JSR Coop_Swap
+	LDA Coop_Role
+	EOR #$01
+	STA Coop_Role
+	LDA #$00
+	STA Coop_P2Alive
+	LDA #$78
+	STA Coop_Timer
+C29_RRet:
+	RTS
+
+; ---------- mode 2: end of frame ----------
+C29_Post:
+	LDA Coop_On
+	BNE C29_Pgo
+	RTS
+C29_Pgo:
+	LDA Coop_Ran
+	BEQ C29_Pn
+	LDA #$00
+	STA Coop_Ran
+	LDA Coop_Save+12
+	STA World_Map_Power+1
+	LDA Coop_SvH
+	STA <Pad_Holding
+	LDA Coop_SvI
+	STA <Pad_Input
+	; 2nd player sprites (OAM $00-$17) use sprite palette 1
+	LDX #$00
+C29_At:
+	LDA Sprite_RAM+2,X
+	AND #$FC
+	ORA #$01
+	STA Sprite_RAM+2,X
+	INX
+	INX
+	INX
+	INX
+	CPX #$18
+	BNE C29_At
+	; only one CHR bank can hold player graphics: alternate when they differ
+	LDA Coop_BankMain
+	CMP Coop_BankP2
+	BEQ C29_Pn
+	LDA <Counter_1
+	AND #$01
+	BNE C29_Odd
+	LDA Coop_BankMain
+	STA PatTable_BankSel+2
+	LDX #$00
+	BEQ C29_Hd
+C29_Odd:
+	LDX #$28
+C29_Hd:
+	LDY #$06
+	LDA #$F8
+C29_H1:
+	STA Sprite_RAM,X
+	INX
+	INX
+	INX
+	INX
+	DEY
+	BNE C29_H1
+C29_Pn:
+	JSR C29_Resolve
+	; keep sprite palette 1 = Luigi green
+	LDA #$2A
+	STA Palette_Buffer+$15
+	LDA #$36
+	STA Palette_Buffer+$16
+	LDA #$0F
+	STA Palette_Buffer+$17
+	LDA <Counter_1
+	AND #$07
+
+cd /home/user/sandbox && diff package.json /tmp/w/proj/package.json; diff vite.config.ts /tmp/w/proj/vite.config.ts; diff index.html /tmp/w/proj/index.html; diff tsconfig.json /tmp/w/proj/tsconfig.json && echo same-ts; ls node_modules | head -3; cat vite.config.ts
+
+12a13
+>     "jsnes": "^3.1.0",
+2c2
+< <html lang="en">
+---
+> <html lang="ar" dir="rtl">
+6c6
+<     <title>Arena Web Dev App</title>
+---
+>     <title>Super Mario Bros. 3 – Co-op (لاعبان معًا)</title>
+same-ts
+@babel
+@esbuild
+@jridgewell
+import path from "path";
+import { fileURLToPath } from "url";
+import tailwindcss from "@tailwindcss/vite";
+import react from "@vitejs/plugin-react";
+import { defineConfig } from "vite";
+import { viteSingleFile } from "vite-plugin-singlefile";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// https://vite.dev/config/
+export default defineConfig({
+  plugins: [react(), tailwindcss(), viteSingleFile()],
+  resolve: {
+    alias: {
+      "@": path.resolve(__dirname, "src"),
+    },
+  },
+});
+
+cd /tmp/w/proj/public/rom-hack && python3 - <<'E' open('defs.asm','w').write('''; --------------------------------------------------------------- ; SMB3 simultaneous 2-player CO-OP hack - variable definitions ; All variables live in unused MMC3 SRAM ($7997-$79FF / $7BD0-$7C1F) ; --------------------------------------------------------------- Coop_On\t\t= $7997\t; 1 = co-op active in this level Coop_InPartner\t= $7998\t; 1 while the 2nd player's state is swapped in Coop_P2Alive\t= $7999\t; 1 = 2nd player on screen and alive Coop_Role\t= $799A\t; 0 = P1 pad drives the main player, 1 = P2 pad does Coop_SwapPend\t= $799B\t; main player "died" -> swap roles Coop_DeadNow\t= $799C\t; 2nd player "died" Coop_Timer\t= $799D\t; respawn timer Coop_Mode\t= $799E Coop_Ret\t= $799F Coop_TmpY\t= $79A0 Coop_TmpX\t= $79A1 Coop_TmpF\t= $79A2 Coop_BankMain\t= $79A3 Coop_BankP2\t= $79A4 Coop_Init\t= $79A5 Coop_Ran\t= $79A6 Coop_SvH\t= $79A7 Coop_SvI\t= $79A8 Coop_Suit\t= $79A9 Coop_T0\t\t= $79AA Coop_T1\t\t= $79AB Coop_T2\t\t= $79AC Coop_T3\t\t= $79AD Coop_SprS\t= $79AE ; pending block-bump of the 2nd player (delivered to the engine after his update) Coop_PB\t\t= $7BD0\t; Player_Bounce value (0 = nothing pending) Coop_PBD\t= $7BD1\t; Player_BounceDir Coop_Save\t= $79B0\t; COOP_SAVESZ bytes: the stored state of the "other" player ''') E cat > fixed_a.asm <<'E' ; ---- fixed bank PRG031 slot A ($E240): bank trampoline + Player_Update hooks ---- Coop_A_Start: ; Call the PRG029 co-op logic with A = mode; returns A ; mode 0 pre-frame, 1 start 2nd player, 2 post-frame, 3 clamp 2nd player, ; 4 level init, 5 swap the two players, 6 after 2nd player's update Coop_B29: STA Coop_Mode LDA PAGE_C000 PHA LDA #29 STA PAGE_C000 JSR PRGROM_Change_C000 JSR Coop29_Main TAX PLA STA PAGE_C000 JSR PRGROM_Change_C000 TXA RTS ; Replaces "JSR Player_DrawAndDoActions29" inside Player_Update CoopHookA: LDA Coop_InPartner BNE CHA_P JMP Player_DrawAndDoActions29 CHA_P: LDA Player_HaltTick BEQ CHA_R DEC Player_HaltTick CHA_R: RTS ; Replaces "JSR Player_DoScrolling" inside Player_Update CoopHookB: LDA Coop_InPartner BNE CHB_P JMP Player_DoScrolling CHB_P: LDA #$03 JMP Coop_B29 ; Replaces "JSR Level_SetPlayerPUpPal" inside Player_Update CoopHookC: LDA Coop_InPartner BNE CHC_R JMP Level_SetPlayerPUpPal CHC_R: RTS ; Replaces "STA Level_ChangeReset" inside Level_Initialize (A = 0 here) CoopLevelInit: STA Level_ChangeReset LDA #$04 JMP Coop_B29 Coop_A_End: E cat > fixed_c.asm <<'E' ; ---- fixed bank PRG030 end ($9FB6): per-frame player driver ---- Coop_C_Start: ; Replaces "JSR Player_Update" in Player_DoGameplay Coop_FrameHook: LDA #$00 JSR Coop_B29\t\t; mode 0: pre-frame (pads / flags / deaths) JSR Player_Update\t; main player (completely original) LDA #$01 JSR Coop_B29\t\t; mode 1: spawn / respawn / swap the 2nd player in BEQ CFH_Post JSR Player_Update\t; 2nd player, same engine, his own variables LDA #$06 JSR Coop_B29\t\t; mode 6: bounce hand-over, swap the 2nd player out CFH_Post: LDA #$02 JMP Coop_B29\t\t; mode 2: post-frame (sprites, palette, bounce delivery) Coop_C_End: E sed -i 's/\\t/\t/g' fixed_c.asm; cat fixed_c.asm | head -8 | cat -A | head -8
+
+; ---- fixed bank PRG030 end ($9FB6): per-frame player driver ----$
+Coop_C_Start:$
+$
+; Replaces "JSR Player_Update" in Player_DoGameplay$
+Coop_FrameHook:$
+^ILDA #$00$
+^IJSR Coop_B29^I^I; mode 0: pre-frame (pads / flags / deaths)$
+^IJSR Player_Update^I; main player (completely original)$
+
+Ran cd /tmp/w/proj/public/rom-hack && cat > fixed_b.as…
+cd /tmp/w/proj/public/rom-hack && python3 - <<'E' src=open('b29.asm').read() # keep everything from C29_Spawn on, rewrite the front i=src.index('; ---------- create / respawn') tail=src[i:] head='''; ---- PRG029 free space: main co-op logic (never calls other banks except fixed ones) ---- Coop29_Start: Coop29_Main: \tLDA Coop_Mode \tBEQ C29_Pre0 \tCMP #$01 \tBNE C29_N1 \tJMP C29_Pre1 C29_N1: \tCMP #$02 \tBNE C29_N2 \tJMP C29_Post C29_N2: \tCMP #$03 \tBNE C29_N3 \tJMP C29_Clamp C29_N3: \tCMP #$05 \tBNE C29_N5 \tJMP Coop29_Swap C29_N5: \tCMP #$06 \tBNE C29_N6 \tJMP C29_P2Post C29_N6: \t; mode 4: level start -> reset everything \tLDA #$00 \tSTA Coop_Init \tSTA Coop_P2Alive \tSTA Coop_Role \tSTA Coop_Timer \tSTA Coop_SwapPend \tSTA Coop_DeadNow \tSTA Coop_Ran \tSTA Coop_InPartner \tSTA Coop_On \tSTA Coop_PB \tSTA Coop_PBD \tLDA Total_Players \tCMP #$02 \tBNE C29_Ret \tLDA <Map_Enter2PFlag \tBNE C29_Ret \tINC Coop_On C29_Ret: \tRTS ; ---------- mode 0: start of frame ---------- C29_Pre0: \tLDA Coop_On \tBEQ C29_Ret \tJSR C29_Resolve \tLDA Coop_Role \tBEQ C29_Ret \t; roles swapped: the main player is driven by pad 2 \tJSR C29_PadP2 \tSTA <Pad_Holding \tSTY <Pad_Input \tRTS ; returns A = pad 2 holding (start/select from pad 1), Y = pad 2 pressed C29_PadP2: \tLDA <Controller1Press \tAND #$30 \tSTA Coop_T0 \tLDA <Controller2Press \tAND #$CF \tORA Coop_T0 \tTAY \tLDA <Controller1 \tAND #$30 \tSTA Coop_T0 \tLDA <Controller2 \tAND #$CF \tORA Coop_T0 \tRTS ; ---------- mode 1: decide whether the 2nd player runs, swap him in ---------- C29_Pre1: \tLDA PatTable_BankSel+2 \tSTA Coop_BankMain \tLDA Coop_On \tBEQ C29_Z \tLDA Coop_Init \tBNE C29_P1a \tINC Coop_Init \tLDA World_Map_Power+1 \tSTA Coop_Suit \tJSR C29_Spawn \tLDA #$01 \tSTA Coop_P2Alive \tBNE C29_P1b C29_P1a: \tLDA Coop_P2Alive \tBNE C29_P1b \tLDA Coop_Timer \tBEQ C29_Z \tDEC Coop_Timer \tBNE C29_Z \tLDA #$00 \tSTA Coop_Suit \tJSR C29_Spawn \tLDA #$01 \tSTA Coop_P2Alive C29_Z: \tLDA #$00 \tRTS C29_P1b: \tLDA <Pad_Holding \tSTA Coop_SvH \tLDA <Pad_Input \tSTA Coop_SvI \tLDA Coop_Role \tBNE C29_P1c \t; main = pad 1, partner = pad 2 \tLDA <Controller2 \tAND #$CF \tSTA <Pad_Holding \tLDA <Controller2Press \tAND #$CF \tSTA <Pad_Input \tJMP C29_Go C29_P1c: \t; main = pad 2, partner = pad 1 \tLDA <Controller1 \tAND #$CF \tSTA <Pad_Holding \tLDA <Controller1Press \tAND #$CF \tSTA <Pad_Input C29_Go: \tJSR Coop29_Swap\\t\\t; the 2nd player's variables become the live ones \tLDA #$01 \tSTA Coop_InPartner \tLDA #$00 \tSTA <Player_SprOff\\t\\t; the 2nd player draws into the first OAM slots \tLDA #$01 \tRTS ; ---------- mode 6: the 2nd player has just been updated (still swapped in) ---------- C29_P2Post: \tLDA PatTable_BankSel+2 \tSTA Coop_BankP2 \tLDA Player_Bounce \tBEQ C6_NB \t; He hit a block: the block-bump engine only looks at the *main* player's \t; Player_Bounce, so hand the request over (it is delivered in mode 2) \tSTA Coop_PB \tLDA Player_BounceDir \tSTA Coop_PBD \tBEQ C6_Clr \tLDA Player_BounceObj \tBNE C6_Clr \tLDA #$20 \tSTA <Player_YVel\\t\\t; head bump: push him down like the engine does for the main player C6_Clr: \tLDA #$00 \tSTA Player_Bounce \tSTA Player_BounceObj \tSTA Player_BounceDir C6_NB: \tLDA #$00 \tSTA Coop_InPartner \tLDA #$28 \tSTA <Player_SprOff \tJSR Coop29_Swap\\t\\t; main player's variables are live again \tLDA #$01 \tSTA Coop_Ran \tRTS '''.replace('\\\\t','\t') tail=tail.replace('JSR Coop_Swap','JSR Coop29_Swap').replace('Coop_Save+12','Coop_Save+CS_Suit') # deliver pending bounce in post tail=tail.replace('''C29_Pgo: \tLDA Coop_Ran''','''C29_Pgo: \t; deliver the 2nd player's block bump to the engine (it spawns the bump \t; object / power-up from the live Player_Bounce, which is the main player's) \tLDA Coop_PB \tBEQ C29_NoPB \tLDA Player_Bounce \tBNE C29_NoPB\t\t; main player bumps this frame: wait one frame \tLDA Coop_PB \tSTA Player_Bounce \tLDA Coop_PBD \tSTA Player_BounceDir \tLDA #$01 \tSTA Player_BounceObj\t; "an object bounced": the engine will not push the main player \tLDA #$00 \tSTA Coop_PB C29_NoPB: \tLDA Coop_Ran''') open('b29.asm','w').write(head+tail) E grep -n "Coop29_Tbl\|Coop_Tbl\|Coop_Swap" b29.asm | head; sed -i 's/\\t/\t/g' b29.asm; grep -c '\\t' b29.asm
+
+33:	STA Coop_SwapPend
+222:	LDA Coop_SwapPend
+225:	STA Coop_SwapPend
+0
+
+Process exited with code 1
+cd /tmp/w/proj/public/rom-hack && python3 - <<'E' s=open('build.py').read() s=s.replace('''def prep(pads):''','''# ---- every per-player variable block that is exchanged when the 2nd player is swapped in/out ---- # (address, length). The swap routine is generated fully unrolled (16 cycles/byte) because the # old table driven loop cost ~3600 cycles per swap, which was the source of the lag. SWAP = [(0x75,1),(0x87,1),(0x90,1),(0xA2,1),(0xAB,1),(0xB4,1),(0xBD,1),(0xCF,1),(0xD8,1), (0xE6,3), # Player_Slopes (0xEC,6), # WalkFrame (was missing -> double speed animation), Suit, Frame, FlipBits, WagCount, IsDying (0x3DD,1),(0x41F,2),(0x511,3),(0x515,1),(0x517,1), (0x544,3), # AboveTop, Slide, UphillFlag (0x54F,11), (0x569,1), (0x56B,6), (0x573,13), # MoveLR .. BounceObj + Counter_ByPlayerSpd (walk animation counter) (0x583,1),(0x585,1), (0x587,7), # Behind_En .. MushFall (0x6A4,2),(0x6B6,1),(0x74D,1),(0x75F,1)] CS = {"SprX": 0xAB, "SprY": 0xB4, "Suit": 0xED, "X": 0x90} def gen_swap(): off = {}; n = 0 for a, l in SWAP: for i in range(l): off[a + i] = n; n += 1 lines = ["; GENERATED by build.py - unrolled swap of the live player variables with Coop_Save", "Coop_S_Start:", "Coop29_Swap:"] for a, l in SWAP: for i in range(l): ad = "$%04X" % (a + i) if a + i > 0xFF else "$%02X" % (a + i) lines += ["\\tLDA " + ad, "\\tLDX Coop_Save+%d" % off[a + i], "\\tSTX " + ad, "\\tSTA Coop_Save+%d" % off[a + i]] lines += ["\\tRTS", "Coop_S_End:"] defs = ["COOP_SAVESZ\\t= %d" % n] + ["CS_%s\\t= %d" % (k, off[v]) for k, v in CS.items()] return "\\n".join(lines) + "\\n", "\\n".join(defs) + "\\n", n SWAP_ASM, SWAP_DEFS, SWAP_N = gen_swap() open(os.path.join(HERE, "swap29.asm"), "w").write(SWAP_ASM) def prep(pads):''') s=s.replace(''' for f in ["defs", "fixed_a", "fixed_b", "fixed_c", "b29"]: shutil.copy(os.path.join(HERE, f + ".asm"), os.path.join(W, "PRG", "coop_" + f + ".asm"))''',''' for f in ["fixed_a", "fixed_b", "fixed_c", "b29", "swap29"]: shutil.copy(os.path.join(HERE, f + ".asm"), os.path.join(W, "PRG", "coop_" + f + ".asm")) wr(os.path.join(W, "PRG", "coop_defs.asm"), rd(os.path.join(HERE, "defs.asm")) + "\\n" + SWAP_DEFS)''') s=s.replace(''' slot(P("prg029.asm"), 159, 256, "b29", "M")''',''' slot(P("prg029.asm"), 2325, 2388, "swap29", "S") # later lines first (slot() shrinks the line list) slot(P("prg029.asm"), 159, 256, "b29", "M")''') s=s.replace('["Coop_A", "Coop_B", "Coop_C", "Coop29"]','["Coop_A", "Coop_B", "Coop_C", "Coop29", "Coop_S"]') s=s.replace('caps = {"A": 128, "B": 111, "M": 1558}','caps = {"A": 128, "B": 111, "M": 1558, "S": 1014}') s=s.replace('need = {"A": sizes["Coop_A"], "B": sizes["Coop_B"], "M": sizes["Coop29"]}','need = {"A": sizes["Coop_A"], "B": sizes["Coop_B"], "M": sizes["Coop29"], "S": sizes["Coop_S"]}') open('build.py','w').write(s) E grep -n "_End\|Coop_S" build.py | head; cd /tmp/w && python3 proj/public/rom-hack/build.py /tmp/w/dis /tmp/w/nesasm/nesasm smb3.nes out 2>&1 | tail -15
+
+31:    lines = ["; GENERATED by build.py - unrolled swap of the live player variables with Coop_Save",
+32:             "Coop_S_Start:", "Coop29_Swap:"]
+36:            lines += ["\tLDA " + ad, "\tLDX Coop_Save+%d" % off[a + i], "\tSTX " + ad, "\tSTA Coop_Save+%d" % off[a + i]]
+37:    lines += ["\tRTS", "Coop_S_End:"]
+105:sizes = {k: s[k + "_End"] - s[k + "_Start"] for k in ["Coop_A", "Coop_B", "Coop_C", "Coop29", "Coop_S"]}
+108:need = {"A": sizes["Coop_A"], "B": sizes["Coop_B"], "M": sizes["Coop29"], "S": sizes["Coop_S"]}
+NES Assembler (v3.1)
+
+pass 1
+pass 2
+#[2]   PRG/prg029.asm
+  295  1D:C6ED                    STA <Player_SprOff              ; the 2nd player draws into the first OAM slots
+       Incorrect zero page address!
+  324  1D:C723                    STA <Player_SprOff
+       Incorrect zero page address!
+# 2 error(s)
+ 
+
+cd /tmp/w && sed -i 's/STA <Player_SprOff/STA Player_SprOff/' proj/public/rom-hack/b29.asm && python3 proj/public/rom-hack/build.py /tmp/w/dis /tmp/w/nesasm/nesasm smb3.nes out 2>&1 | tail -15
+
+sizes {'Coop_A': 75, 'Coop_B': 139, 'Coop_C': 28, 'Coop29': 768, 'Coop_S': 889} A@ 0xe240 B@ 0xe8dc C@ 0x9fb6 M@ 0xc5ea
+Traceback (most recent call last):
+  File "/tmp/w/proj/public/rom-hack/build.py", line 110, in <module>
+    assert need[k] <= caps[k], ("slot overflow", k, need[k], caps[k])
+           ^^^^^^^^^^^^^^^^^^
+AssertionError: ('slot overflow', 'B', 139, 111)
+
+cd /tmp/w/proj/public/rom-hack && python3 - <<'E' b=open('fixed_b.asm').read() i=b.index('; Entered (via JMP) from the first instruction of Player_Die') j=b.index('Coop_B_End:') die=b[i:j] open('fixed_b.asm','w').write(b[:i]+b[j:]) a=open('fixed_a.asm').read() a=a.replace('Coop_A_End:',die+'Coop_A_End:') open('fixed_a.asm','w').write(a) E cd /tmp/w && python3 proj/public/rom-hack/build.py /tmp/w/dis /tmp/w/nesasm/nesasm smb3.nes out 2>&1 | tail -15
+
+sizes {'Coop_A': 108, 'Coop_B': 106, 'Coop_C': 28, 'Coop29': 768, 'Coop_S': 889} A@ 0xe240 B@ 0xe8fd C@ 0x9fb6 M@ 0xc5ea
+IPS bytes 2008 records 14
+
+cd /tmp/w/h && node t3.mjs ../out/smb3-coop.nes a
+
+on 1 p2 1
+0 P1 x 26 0 y 128 frame 63 walk 3 | saved(P2) x 26 sup 0
+5 P1 x 116 0 y 128 frame 62 walk 0 | saved(P2) x 116 sup 0
+10 P1 x 126 0 y 128 frame 75 walk 2 | saved(P2) x 123 sup 0
+15 P1 x 126 0 y 83 frame 75 walk 2 | saved(P2) x 123 sup 0
+20 P1 x 126 0 y 160 frame 75 walk 2 | saved(P2) x 129 sup 0
+25 P1 x 126 0 y 160 frame 75 walk 2 | saved(P2) x 129 sup 0
+20 20 20 20 20 20 7 0 0 0 0 0 0 0 0 0 0 0 7 5 0 0 0 0 0 0 0 0 0 0
+
+cd /tmp/w/h && cat > t4.mjs <<'E' import {enter,m} from './enter.mjs'; import {B,run,png} from './lib.mjs'; const env=enter(process.argv[2]); const nes=env.nes; // walk right slowly (no B), jump regularly nes.buttonDown(1,B.RIGHT);nes.buttonDown(2,B.RIGHT); let ch1=0,ch2=0,p1=-1,p2=-1,lag=0,frames=0; for(let f=0;f<100;f++){ run(env,1); const a=m(env,0xec), b=m(env,0x79B0+12); if(a!==p1){ch1++;p1=a} if(b!==p2){ch2++;p2=b} } console.log('P1 walkframe changes/100f',ch1,' P2',ch2, 'x',m(env,0x90), m(env,0x79B0+2)); png(env.fb,'/tmp/w/'+process.argv[3]+'_w.png'); E node t4.mjs ../out/smb3-coop.nes n; node t4.mjs /tmp/w/out_old.nes o 2>/dev/null | tail -1
+
+P1 walkframe changes/100f 18  P2 18 x 118 117
+
+cd /tmp/w && python3 - <<'E' import base64,re s=open('/tmp/w/proj/src/nes/coopPatch.ts').read() ips=base64.b64decode(re.search(r'"([A-Za-z0-9+/=]+)"',s).group(1)) rom=bytearray(open('smb3.nes','rb').read()) p=5 while ips[p:p+3]!=b'EOF': off=int.from_bytes(ips[p:p+3],'big');sz=int.from_bytes(ips[p+3:p+5],'big');p+=5 rom[off:off+sz]=ips[p:p+sz];p+=sz open('old.nes','wb').write(rom) E cd h && node t4.mjs ../old.nes o
+
+P1 walkframe changes/100f 12  P2 1 x 77 77
+
+cd /tmp/w/h && sed -i 's/ tap(env,1,B.SEL,4,10);/ if(!process.env.NOSEL) tap(env,1,B.SEL,4,10);/' enter.mjs && NOSEL=1 node t4.mjs ../../smb3.nes v 2>&1 | tail -2; ls /tmp/w/smb3.nes && NOSEL=1 node t4.mjs /tmp/w/smb3.nes v
+
+
+Node.js v20.20.2
+/tmp/w/smb3.nes
+P1 walkframe changes/100f 18  P2 1 x 115 0
+
+Ran cp /tmp/w/n_w.png /home/user/sandbox/shots/
+Readn_w.png
+cd /tmp/w/h && cat > t5.mjs <<'E' import {enter,m} from './enter.mjs'; import {B,run,png} from './lib.mjs'; const env=enter(process.argv[2]); const nes=env.nes; const tag=process.argv[3]; const SV=0x79B0; const X=+process.argv[4]||0xB8; run(env,5); nes.cpu.mem[SV+2]=X; // P2 X console.log('P2 X',m(env,SV+2),'Y',m(env,SV+3),'P1 X',m(env,0x90)); for(let k=0;k<4;k++){ nes.buttonDown(2,B.A); for(let f=0;f<18;f++){run(env,1); if(f%3==0) console.log(k,f,'P2 y',m(env,SV+3),'yvel',m(env,SV+7),'PB',m(env,0x7BD0),'live PB',m(env,0x57c),'bumpobj6',m(env,0x7), m(env,0x2b)) } nes.buttonUp(2,B.A); run(env,40); png(env.fb,`/tmp/w/${tag}_b${k}.png`); } E node t5.mjs ../out/smb3-coop.nes n 184 | head -40
+
+P2 X 184 Y 128 P1 X 24
+0 0 P2 y 128 yvel 201 PB 0 live PB 0 bumpobj6 13 128
+0 3 P2 y 117 yvel 204 PB 0 live PB 0 bumpobj6 13 128
+0 6 P2 y 108 yvel 207 PB 0 live PB 0 bumpobj6 13 128
+0 9 P2 y 99 yvel 210 PB 0 live PB 0 bumpobj6 13 128
+0 12 P2 y 93 yvel 32 PB 0 live PB 0 bumpobj6 1 128
+0 15 P2 y 97 yvel 42 PB 0 live PB 0 bumpobj6 5 128
+1 0 P2 y 128 yvel 201 PB 0 live PB 0 bumpobj6 1 128
+1 3 P2 y 118 yvel 204 PB 0 live PB 0 bumpobj6 1 128
+1 6 P2 y 108 yvel 207 PB 0 live PB 0 bumpobj6 5 128
+1 9 P2 y 99 yvel 210 PB 0 live PB 0 bumpobj6 5 128
+1 12 P2 y 93 yvel 5 PB 0 live PB 0 bumpobj6 5 128
+1 15 P2 y 95 yvel 20 PB 0 live PB 0 bumpobj6 5 128
+2 0 P2 y 128 yvel 201 PB 0 live PB 0 bumpobj6 13 128
+2 3 P2 y 118 yvel 204 PB 0 live PB 0 bumpobj6 13 128
+2 6 P2 y 108 yvel 207 PB 0 live PB 0 bumpobj6 13 128
+2 9 P2 y 99 yvel 210 PB 0 live PB 0 bumpobj6 13 128
+2 12 P2 y 93 yvel 5 PB 0 live PB 0 bumpobj6 13 128
+2 15 P2 y 95 yvel 20 PB 0 live PB 0 bumpobj6 13 128
+3 0 P2 y 128 yvel 201 PB 0 live PB 0 bumpobj6 13 128
+3 3 P2 y 118 yvel 204 PB 0 live PB 0 bumpobj6 13 128
+3 6 P2 y 108 yvel 207 PB 0 live PB 0 bumpobj6 13 128
+3 9 P2 y 99 yvel 210 PB 0 live PB 0 bumpobj6 13 128
+3 12 P2 y 93 yvel 5 PB 0 live PB 0 bumpobj6 13 128
+3 15 P2 y 95 yvel 20 PB 0 live PB 0 bumpobj6 13 128
+
+Ran cd /tmp/w/h && cat > t6.mjs <<'E' import {enter,m}…
+Readn_after.png
+Readn_after.png
+cd /tmp/w/h && cat > t7.mjs <<'E' import {enter,m} from './enter.mjs'; import {B,run,png} from './lib.mjs'; const env=enter(process.argv[2]); const nes=env.nes; const tag=process.argv[3]; const SV=0x79B0; run(env,5); for(const [i,x] of [[0,200],[1,184]]){ nes.cpu.mem[SV+2]=x; nes.buttonDown(2,B.A); run(env,25); nes.buttonUp(2,B.A); run(env,70); png(env.fb,`/tmp/w/${tag}_hit${i}.png`); console.log(i,'coins',m(env,0x7ccd), 'live PB',m(env,0x57c),'pend',m(env,0x7BD0)); } E node t7.mjs ../out/smb3-coop.nes n; cp /tmp/w/n_hit1.png /home/user/sandbox/shots/
+
+0 coins 0 live PB 0 pend 0
+1 coins 0 live PB 0 pend 0
+
+Readn_hit1.png
+Readn_hit1.png
+cd /tmp/w/h && cat > t8.mjs <<'E' import {enter,m} from './enter.mjs'; import {B,run,png} from './lib.mjs'; const env=enter(process.argv[2]); const nes=env.nes; const SV=0x79B0; run(env,5); for(const x of [200,184,184]){ nes.cpu.mem[SV+2]=x; console.log('set',x,'X now',m(env,SV+2),'Y',m(env,SV+3),'inair',m(env,SV+8),'alive',m(env,0x7999)); nes.buttonDown(2,B.A); let s=''; for(let f=0;f<30;f++){run(env,1); s+=m(env,SV+3)+'/'+m(env,SV+2)+' ';} nes.buttonUp(2,B.A); run(env,70); console.log(s); } E node t8.mjs ../out/smb3-coop.nes
+
+set 200 X now 200 Y 128 inair 0 alive 1
+128/200 124/200 121/200 117/200 114/200 111/200 108/200 105/200 102/200 99/200 96/200 93/200 90/201 88/202 85/203 83/204 80/205 78/205 75/205 73/205 71/205 68/205 66/205 64/205 62/205 61/205 59/205 58/205 57/205 57/205 
+set 184 X now 184 Y 128 inair 0 alive 1
+128/184 124/184 121/184 118/184 114/184 111/184 108/184 105/184 102/184 99/184 96/184 93/184 95/184 95/184 98/184 100/184 103/184 106/184 110/184 114/184 118/184 122/184 126/184 128/184 128/184 128/184 128/184 128/184 128/184 128/184 
+set 184 X now 184 Y 128 inair 0 alive 1
+128/184 124/184 121/184 118/184 114/184 111/184 108/184 105/184 102/184 99/184 96/184 93/184 93/184 94/184 94/184 95/184 97/184 98/184 100/184 102/184 105/184 108/184 111/184 114/184 118/184 122/184 126/184 128/184 128/184 128/184 
+
+cd /tmp/w/h && sed -i 's/\[\[0,200\],\[1,184\]\]/[[0,184],[1,172]]/' t7.mjs && node t7.mjs ../out/smb3-coop.nes n; cp /tmp/w/n_hit1.png /home/user/sandbox/shots/n_hit1b.png
+
+0 coins 0 live PB 0 pend 0
+1 coins 0 live PB 0 pend 0
+
+Readn_hit1b.png
+cd /tmp/w/h && cat > t9.mjs <<'E' import {enter,m} from './enter.mjs'; import {B,run,png} from './lib.mjs'; const env=enter(process.argv[2]); const nes=env.nes; run(env,5); // move P2 far left-ish, P1 to block nes.cpu.mem[0x90]=172; nes.cpu.mem[0x79B0+2]=60; nes.buttonDown(1,B.A); run(env,25); nes.buttonUp(1,B.A); run(env,60); png(env.fb,'/tmp/w/n_p1hit.png'); // both at the same time under two blocks console.log('P1 alive', m(env,0x90), 'P2', m(env,0x79B0+2)); // lag test while P2 near enemies: count VSO per 60 frames nes.buttonDown(1,B.RIGHT);nes.buttonDown(2,B.RIGHT);nes.buttonDown(1,B.B);nes.buttonDown(2,B.B); let out=[]; for(let c=0;c<15;c++){env.fh=0;run(env,20);out.push(env.fh);if(m(env,0x7999)==0)break;} console.log(out.join(' ')); E node t9.mjs ../out/smb3-coop.nes; cp /tmp/w/n_p1hit.png /home/user/sandbox/shots/
+
+P1 alive 172 P2 60
+40 31
+
+Readn_p1hit.png
+Deployed the project
